@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:local="clr-namespace:AutoFlip"
              x:Class="AutoFlip.MainPage"
              Title="翻页识别"
              BackgroundColor="#F4F6F5">
@@ -76,12 +77,18 @@
                 </Grid>
             </VerticalStackLayout>
 
-            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="12">
-                <Label Text="自动上滑次数" FontSize="14" TextColor="#52615B" VerticalOptions="Center" />
+            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
+                <VerticalStackLayout Spacing="2" VerticalOptions="Center">
+                    <Label Text="自动上滑次数" FontSize="14" TextColor="#52615B" />
+                    <Label Text="成功触发的滑动手势累计次数" FontSize="12" TextColor="#68766F" />
+                </VerticalStackLayout>
                 <Label x:Name="SwipeCountLabel" Grid.Column="1" Text="0"
-                       FontSize="16" FontAttributes="Bold" TextColor="#176B56" />
-                <Label Grid.Row="1" Text="成功触发的滑动手势累计次数"
-                       FontSize="12" TextColor="#7A8580" />
+                       FontSize="16" FontAttributes="Bold" TextColor="#176B56" VerticalOptions="Center" />
+                <Button x:Name="ResetSwipeCountButton" Grid.Column="2" Text="清零"
+                        SemanticProperties.Hint="清零自动上滑累计次数" Clicked="OnResetSwipeCountClicked"
+                        FontSize="14" Padding="12,0" HeightRequest="48" VerticalOptions="Center"
+                        BackgroundColor="White" TextColor="#40514A" BorderColor="#D3DDD8"
+                        BorderWidth="1" CornerRadius="5" />
             </Grid>
 
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
@@ -112,12 +119,37 @@
             </Grid>
 
             <BoxView HeightRequest="1" Color="#DCE3DF" Margin="0,2,0,0" />
-            <Grid ColumnDefinitions="*,Auto">
-                <Label Text="处理状态" FontSize="13" FontAttributes="Bold" TextColor="#52615B" />
-                <Label x:Name="LastMatchLabel" Grid.Column="1" Text="暂无"
-                       FontSize="12" TextColor="#76827C" MaxLines="2"
-                       LineBreakMode="TailTruncation" HorizontalTextAlignment="End" />
-            </Grid>
+            <VerticalStackLayout Spacing="8">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <Label Text="处理日志" FontSize="15" FontAttributes="Bold" TextColor="#26352F"
+                           VerticalOptions="Center" SemanticProperties.HeadingLevel="Level2" />
+                    <Button x:Name="ToggleLogButton" Grid.Column="1" Text="展开" Clicked="OnToggleLogClicked"
+                            SemanticProperties.Hint="显示最近 30 条处理日志" FontSize="14" Padding="12,0"
+                            HeightRequest="48" BackgroundColor="White" TextColor="#40514A"
+                            BorderColor="#D3DDD8" BorderWidth="1" CornerRadius="5" />
+                </Grid>
+                <Label x:Name="EmptyLogLabel" Text="暂无处理记录" FontSize="12" TextColor="#68766F" />
+                <VerticalStackLayout x:Name="LogList" Spacing="0">
+                    <BindableLayout.ItemTemplate>
+                        <DataTemplate x:DataType="local:ProcessingLogEntry">
+                            <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,1" ColumnSpacing="12">
+                                <Label Text="{Binding Timestamp}" FontSize="12" TextColor="#68766F"
+                                       Margin="0,8,0,0" />
+                                <VerticalStackLayout Grid.Column="1" Spacing="3" Padding="0,8">
+                                    <Label Text="{Binding Heading}" FontSize="13" FontAttributes="Bold"
+                                           TextColor="#26352F" />
+                                    <Label Text="{Binding Detail}" IsVisible="{Binding HasDetail}"
+                                           FontSize="12" TextColor="#52615B" />
+                                </VerticalStackLayout>
+                                <BoxView Grid.Row="1" Grid.ColumnSpan="2" Color="#DCE3DF" />
+                            </Grid>
+                        </DataTemplate>
+                    </BindableLayout.ItemTemplate>
+                </VerticalStackLayout>
+            </VerticalStackLayout>
+
+            <Label x:Name="AppVersionLabel" FontSize="12" TextColor="#68766F"
+                   HorizontalTextAlignment="Center" />
         </VerticalStackLayout>
     </ScrollView>
 </ContentPage>

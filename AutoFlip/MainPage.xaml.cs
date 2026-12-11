@@ -1,10 +1,8 @@
+using Microsoft.Maui.ApplicationModel;
 using Microsoft.Maui.Storage;
 
 #if ANDROID
 using Android.Content;
-using Android.App;
-using Android.Views.Accessibility;
-using Android.AccessibilityServices;
 using Android.Provider;
 #endif
 
@@ -21,15 +19,19 @@ public partial class MainPage : ContentPage
     private const string SwipeCooldownKey = "autoflip.swipeCooldownHalfSeconds";
     private const string OverlayVisibleKey = "autoflip.overlayVisible";
     private const string SwipeCountKey = "autoflip.swipeCount";
-    private const string DiagnosticKey = "autoflip.diagnostic";
+    private const string SessionSwipeBaselineKey = "autoflip.sessionSwipeBaseline";
     private const string DefaultKeyword = "上滑继续观看";
     private string _direction = "Up";
     private string _region = "Middle";
     private IDispatcherTimer? _refreshTimer;
+    private long _logRevision = -1;
+    private bool _logExpanded;
+    private bool? _accessibilityEnabled;
 
     public MainPage()
     {
         InitializeComponent();
+        AppVersionLabel.Text = $"版本 {AppInfo.Current.VersionString}";
         var savedKeywords = Preferences.Get(KeywordsKey, "");
         KeywordEntry.Text = string.IsNullOrWhiteSpace(savedKeywords) ? DefaultKeyword : savedKeywords;
         _direction = Preferences.Get(DirectionKey, "Up");
@@ -49,6 +51,8 @@ public partial class MainPage : ContentPage
         base.OnAppearing();
         RefreshServiceStatus();
         UpdateRunButton();
+        UpdateSwipeCount();
+        UpdateProcessingLog();
         _refreshTimer ??= Dispatcher.CreateTimer();
         _refreshTimer.Interval = TimeSpan.FromMilliseconds(700);
         _refreshTimer.Tick -= OnRefreshTick;
@@ -119,21 +123,65 @@ public partial class MainPage : ContentPage
         }
 
         Preferences.Set(RegionSelectionRequestedKey, true);
-        LastMatchLabel.Text = "正在准备区域框选";
+        ProcessingLog.Add("正在准备区域框选");
         Platform.CurrentActivity?.MoveTaskToBack(true);
     }
 
     private void OnRefreshTick(object? sender, EventArgs e)
     {
+#if ANDROID
+        if (MainActivity.IsForeground)
+            RefreshServiceStatus();
+#endif
         UpdateRunButton();
-        LastMatchLabel.Text = Preferences.Get(DiagnosticKey, "等待识别");
-        SwipeCountLabel.Text = Preferences.Get(SwipeCountKey, 0).ToString();
+        UpdateProcessingLog();
+        UpdateSwipeCount();
         var region = Preferences.Get(RegionKey, "Middle");
         if (_region != region)
         {
             _region = region;
             UpdateRegionButtons();
         }
+    }
+
+    private void UpdateProcessingLog()
+    {
+        var limit = _logExpanded ? ProcessingLog.Capacity : ProcessingLog.PreviewCount;
+        var entries = ProcessingLog.ReadChanges(ref _logRevision, limit);
+        if (entries is null)
+            return;
+
+        BindableLayout.SetItemsSource(LogList, entries);
+        EmptyLogLabel.IsVisible = entries.Length == 0;
+    }
+
+    private void OnToggleLogClicked(object? sender, EventArgs e)
+    {
+        _logExpanded = !_logExpanded;
+        ToggleLogButton.Text = _logExpanded ? "收起" : "展开";
+        SemanticProperties.SetHint(ToggleLogButton, _logExpanded ? "仅显示最近 3 条处理日志" : "显示最近 30 条处理日志");
+        _logRevision = -1;
+        UpdateProcessingLog();
+    }
+
+    private async void OnResetSwipeCountClicked(object? sender, EventArgs e)
+    {
+        if (!await DisplayAlertAsync("清零自动上滑次数", "要将累计次数清零吗？", "清零", "取消"))
+            return;
+
+        var count = Preferences.Get(SwipeCountKey, 0);
+        var baseline = Preferences.Get(SessionSwipeBaselineKey, 0);
+        // Shift the session's baseline by the same amount as the cumulative count.
+        Preferences.Set(SessionSwipeBaselineKey, baseline - count);
+        Preferences.Set(SwipeCountKey, 0);
+        UpdateSwipeCount();
+    }
+
+    private void UpdateSwipeCount()
+    {
+        var count = Preferences.Get(SwipeCountKey, 0);
+        SwipeCountLabel.Text = count.ToString();
+        ResetSwipeCountButton.IsEnabled = count > 0;
     }
 
     private async void OnServiceClicked(object? sender, EventArgs e)
@@ -174,13 +222,16 @@ public partial class MainPage : ContentPage
 #endif
             Preferences.Set(KeywordsKey, string.Join(",", keywords));
             Preferences.Set(RunningKey, true);
+            ProcessingLog.Add("已开启识别");
         }
         else
         {
             Preferences.Set(RunningKey, false);
+            ProcessingLog.Add("已暂停识别");
         }
 
         UpdateRunButton();
+        UpdateProcessingLog();
         RefreshServiceStatus();
     }
 
@@ -222,6 +273,10 @@ public partial class MainPage : ContentPage
     {
 #if ANDROID
         var enabled = IsAccessibilityServiceEnabled();
+        if (_accessibilityEnabled == enabled)
+            return;
+
+        _accessibilityEnabled = enabled;
         ServiceDot.Color = enabled ? Color.FromArgb("#16866A") : Color.FromArgb("#E3A63B");
         ServiceStatus.Text = enabled
             ? "无障碍服务已启用，可在悬浮窗暂停或继续"
@@ -233,10 +288,21 @@ public partial class MainPage : ContentPage
 #if ANDROID
     private static bool IsAccessibilityServiceEnabled()
     {
-        var manager = (AccessibilityManager?)Platform.CurrentActivity?
-            .GetSystemService(Context.AccessibilityService);
-        var services = manager?.GetEnabledAccessibilityServiceList(FeedbackFlags.AllMask);
-        return services?.Any(info => info.Id?.Contains("KeywordFlipService", StringComparison.Ordinal) == true) == true;
+        var context = Platform.AppContext;
+        var packageName = context.PackageName;
+        var serviceClassName = $"{packageName}.{nameof(KeywordFlipService)}";
+        var enabledServices = Settings.Secure.GetString(context.ContentResolver, Settings.Secure.EnabledAccessibilityServices);
+        if (string.IsNullOrEmpty(enabledServices))
+            return false;
+
+        foreach (var service in enabledServices.Split(':', StringSplitOptions.RemoveEmptyEntries))
+        {
+            using var component = ComponentName.UnflattenFromString(service);
+            if (component?.PackageName == packageName && component?.ClassName == serviceClassName)
+                return true;
+        }
+
+        return false;
     }
 #endif
 
