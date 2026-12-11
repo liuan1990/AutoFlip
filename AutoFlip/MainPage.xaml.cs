@@ -58,6 +58,9 @@ public partial class MainPage : ContentPage
         _refreshTimer.Tick -= OnRefreshTick;
         _refreshTimer.Tick += OnRefreshTick;
         _refreshTimer.Start();
+#if ANDROID
+        StartAppUpdateCheck();
+#endif
     }
 
     protected override void OnDisappearing()

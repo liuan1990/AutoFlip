@@ -18,12 +18,12 @@ v1.0.3 主界面，包含关键词、翻页方向、自定义识别区域、计�
 | --- | --- |
 | 应用名称 | 翻页识别（AutoFlip） |
 | 包名 | `cn.codex.autoflip` |
-| 本地构建版本 | `1.0.3`，Android 版本代码 `4` |
+| 当前版本 | `1.0.4`，Android 版本代码 `5` |
 | 系统要求 | Android 11（API 30）及以上，目标 API 36 |
 | 版本查看 | 滚动到应用首页底部 |
 | 项目许可证 | MIT License |
 
-本地安装包位于 `output/AutoFlip-v1.0.3.apk`，使用本机 Android 调试证书签名。公开发行包见 [GitHub Releases](https://github.com/liuan1990/AutoFlip/releases)。历次变更见 [CHANGELOG.md](CHANGELOG.md)。
+本地安装包位于 `output/AutoFlip-v1.0.4.apk`，使用本机 Android 调试证书签名。公开发行包见 [GitHub Releases](https://github.com/liuan1990/AutoFlip/releases)。历次变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
 
@@ -36,6 +36,8 @@ v1.0.3 主界面，包含关键词、翻页方向、自定义识别区域、计�
 - OCR 在设备端使用 Google ML Kit 中文识别。原图未命中时，应用对同一选区放大并增强对比度后再识别，并使用选区内可见的无障碍文字辅助匹配。
 
 ## 使用与权限
+
+从 `1.0.4` 起，每次全新打开应用时自动检查 GitHub 正式版。确认更新后下载 APK，首次安装可能需要在系统设置中授权，最后在 Android 安装界面确认覆盖更新。
 
 1. 安装 APK，打开「翻页识别」，点按「开启无障碍服务」，在系统设置中启用「翻页识别」后返回首页。
 2. 设置关键词、方向和识别区。要精确识别底部提示文字，先打开目标页面，再长按悬浮控件进入框选。上下拖动横向分界线，保留线下方的全宽区域，然后点按「保存」。也可从首页的「自定义框选」进入。
@@ -59,6 +61,8 @@ dotnet build .\AutoFlip\AutoFlip.csproj -c Release -f net10.0-android -p:Android
 ```
 
 签名 APK 的构建输出位于 `AutoFlip/bin/Release/net10.0-android/cn.codex.autoflip-Signed.apk`。覆盖升级要求新旧安装包使用同一签名证书。仓库不包含签名密钥，发布时请使用自己的发布密钥并妥善保管。Windows 上若 AAPT 无法读取含中文的构建路径，可通过 ASCII 盘符映射构建目录。
+
+发布在线更新时，递增应用版本和 Android 版本代码，创建形如 `v1.0.4` 的正式 GitHub Release，并上传同版本的 `AutoFlip-v1.0.4.apk` 附件。APK 的包名和签名须与要升级的已安装版本一致。
 
 ## 第三方组件与资源
 
