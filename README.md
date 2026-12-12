@@ -18,12 +18,12 @@ v1.0.3 主界面，包含关键词、翻页方向、自定义识别区域、计�
 | --- | --- |
 | 应用名称 | 翻页识别（AutoFlip） |
 | 包名 | `cn.codex.autoflip` |
-| 当前版本 | `1.0.4`，Android 版本代码 `5` |
+| 当前版本 | `1.0.5`，Android 版本代码 `6` |
 | 系统要求 | Android 11（API 30）及以上，目标 API 36 |
 | 版本查看 | 滚动到应用首页底部 |
 | 项目许可证 | MIT License |
 
-本地安装包位于 `output/AutoFlip-v1.0.4.apk`，使用本机 Android 调试证书签名。公开发行包见 [GitHub Releases](https://github.com/liuan1990/AutoFlip/releases)。历次变更见 [CHANGELOG.md](CHANGELOG.md)。
+本地安装包位于 `output/AutoFlip-v1.0.5.apk`，使用本机 Android 调试证书签名。公开发行包见 [GitHub Releases](https://github.com/liuan1990/AutoFlip/releases)。历次变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
 
@@ -33,7 +33,7 @@ v1.0.3 主界面，包含关键词、翻页方向、自定义识别区域、计�
 - 悬浮条可暂停或恢复识别，拖动后会贴边缩成悬浮球。悬浮球显示本次应用进程启动以来的次数。
 - 首页显示累计手势次数，可通过「清零」重置累计值。计数以 Android 的手势完成回调为准，目标页面是否翻页需另行观察。
 - 首页底部的处理日志默认实时显示最近 3 条，点按「展开」可查看最近 30 条。日志带时间，区分截图失败、OCR 失败、未命中、命中、冷却和手势结果。连续相同结果合并计数，记录仅在内存中保留，关闭应用时清空。
-- OCR 在设备端使用 Google ML Kit 中文识别。原图未命中时，应用对同一选区放大并增强对比度后再识别，并使用选区内可见的无障碍文字辅助匹配。
+- OCR 在设备端使用 Google ML Kit 中文识别。原图未命中时，使用选区内可见的无障碍文字辅助匹配。
 
 ## 使用与权限
 

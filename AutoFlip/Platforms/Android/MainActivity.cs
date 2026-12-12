@@ -30,6 +30,7 @@ public class MainActivity : MauiAppCompatActivity
     {
         _isForeground = true;
         base.OnResume();
+        KeywordFlipService.RefreshOverlayAfterResume();
         if (Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault()?.Page is MainPage page)
             page.ContinueAppUpdate();
     }

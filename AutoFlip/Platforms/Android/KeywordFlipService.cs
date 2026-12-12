@@ -55,6 +55,7 @@ public sealed class KeywordFlipService : AccessibilityService
     private const long GestureTimeoutMs = 3000;
     private const long FailedGestureRetryMs = 1000;
     private const long MinimumCaptureIntervalMs = 500;
+    private const long OverlayRetryDelayMs = 3000;
     private static KeywordFlipService? _connectedService;
     private readonly Handler _handler = new(Looper.MainLooper!);
     private readonly IExecutor _screenshotExecutor = Executors.NewSingleThreadExecutor()!;
@@ -66,6 +67,7 @@ public sealed class KeywordFlipService : AccessibilityService
     private RegionSelectorView? _regionSelector;
     private bool _overlayCollapsed;
     private bool _overlayOnRight;
+    private long _nextOverlayRetryAt;
     private bool _foregroundActive;
     private long _lastCaptureAt;
     private long _captureStartedAt;
@@ -101,8 +103,34 @@ public sealed class KeywordFlipService : AccessibilityService
         _recognizer ??= TextRecognition.GetClient(new ChineseTextRecognizerOptions.Builder().Build());
         _windowManager = GetSystemService(WindowService)?.JavaCast<IWindowManager>();
         ProcessingLog.Add("无障碍服务已连接");
+        Log.Info("KeywordFlipService", "Accessibility service connected");
         CreateOverlay();
         _handler.Post(_poll);
+    }
+
+    internal static void RefreshOverlayAfterResume()
+    {
+        var service = _connectedService;
+        if (service is null)
+            return;
+
+        service._handler.Post(() =>
+        {
+            if (!ReferenceEquals(_connectedService, service) ||
+                !Preferences.Get(OverlayVisibleKey, true))
+            {
+                return;
+            }
+
+            service._windowManager ??= service.GetSystemService(WindowService)?.JavaCast<IWindowManager>();
+            if (service._overlay is not null && !service._overlay.IsAttachedToWindow)
+                service.RemoveOverlay();
+
+            service.CreateOverlay();
+            if (service._overlay is not null)
+                service._overlay.Visibility = ViewStates.Visible;
+            service.UpdateOverlay();
+        });
     }
 
     public override void OnAccessibilityEvent(AccessibilityEvent? e)
@@ -173,6 +201,8 @@ public sealed class KeywordFlipService : AccessibilityService
         }
         else if (Preferences.Get(OverlayVisibleKey, true))
         {
+            if (_overlay is not null && !_overlay.IsAttachedToWindow)
+                RemoveOverlay();
             CreateOverlay();
             if (_overlay is not null)
                 _overlay.Visibility = ViewStates.Visible;
@@ -364,7 +394,7 @@ public sealed class KeywordFlipService : AccessibilityService
             {
                 if (!IsCurrentCapture(captureId))
                 {
-                    capturedBitmap.Recycle();
+                    ReleaseBitmap(capturedBitmap);
                     return;
                 }
 
@@ -375,7 +405,7 @@ public sealed class KeywordFlipService : AccessibilityService
         catch (Exception exception)
         {
             Log.Warn("KeywordFlipService", $"Region selector screenshot failed: {exception}");
-            screenshot?.Recycle();
+            ReleaseBitmap(screenshot);
             result.HardwareBuffer?.Close();
             CompleteCapture(captureId);
             FinishRegionSelectorFailure("屏幕截图失败，区域框选已取消");
@@ -386,7 +416,7 @@ public sealed class KeywordFlipService : AccessibilityService
     {
         if (_windowManager is null || _regionSelector is not null)
         {
-            screenshot.Recycle();
+            ReleaseBitmap(screenshot);
             return;
         }
 
@@ -500,48 +530,50 @@ public sealed class KeywordFlipService : AccessibilityService
             }
 
             using var hardware = Bitmap.WrapHardwareBuffer(buffer, result.ColorSpace);
-            using var source = hardware?.Copy(Bitmap.Config.Argb8888!, false)
+            var source = hardware?.Copy(Bitmap.Config.Argb8888!, false)
                 ?? throw new InvalidOperationException("Screenshot bitmap is unavailable.");
-            var (top, height) = RecognitionRegion.GetCrop(source.Height, capture.Region, capture.CustomTop);
-            crop = Bitmap.CreateBitmap(source.Width, height, Bitmap.Config.Argb8888!);
-            using (var canvas = new Canvas(crop))
+            try
             {
-                using var sourceRect = new Android.Graphics.Rect(0, top, source.Width, top + height);
-                using var cropRect = new Android.Graphics.Rect(0, 0, source.Width, height);
-                canvas.DrawBitmap(source, sourceRect, cropRect, null);
-                if (capture.OverlayBounds is { } bounds)
+                var (top, height) = RecognitionRegion.GetCrop(source.Height, capture.Region, capture.CustomTop);
+                crop = Bitmap.CreateBitmap(source.Width, height, Bitmap.Config.Argb8888!);
+                using (var canvas = new Canvas(crop))
                 {
-                    using var paint = new AndroidPaint { Color = AndroidColor.Black };
-                    canvas.DrawRect(bounds.Left, bounds.Top - top, bounds.Right, bounds.Bottom - top, paint);
+                    using var sourceRect = new Android.Graphics.Rect(0, top, source.Width, top + height);
+                    using var cropRect = new Android.Graphics.Rect(0, 0, source.Width, height);
+                    canvas.DrawBitmap(source, sourceRect, cropRect, null);
+                    if (capture.OverlayBounds is { } bounds)
+                    {
+                        using var paint = new AndroidPaint { Color = AndroidColor.Black };
+                        canvas.DrawRect(bounds.Left, bounds.Top - top, bounds.Right, bounds.Bottom - top, paint);
+                    }
                 }
-            }
 
-            StartOcr(capture with { Width = source.Width, Height = source.Height }, crop, enhanced: false);
-            crop = null;
+                StartOcr(capture with { Width = source.Width, Height = source.Height }, crop);
+                crop = null;
+            }
+            finally
+            {
+                ReleaseBitmap(source);
+            }
         }
         catch (Exception exception)
         {
-            crop?.Dispose();
+            ReleaseBitmap(crop);
             RecordCaptureFailure(capture.Id, "截图裁剪或 OCR 初始化失败", exception.GetType().Name, exception.Message);
-        }
-        finally
-        {
-            buffer?.Close();
         }
     }
 
-    private void StartOcr(RecognitionCapture capture, Bitmap bitmap, bool enhanced)
+    private void StartOcr(RecognitionCapture capture, Bitmap bitmap)
     {
         var recognizer = _recognizer ?? throw new InvalidOperationException("OCR is unavailable.");
-        var listener = new OcrListener(this, capture, bitmap, enhanced);
+        var listener = new OcrListener(this, capture, bitmap);
         recognizer.Process(InputImage.FromBitmap(bitmap, 0))
             .AddOnSuccessListener(listener)
             .AddOnFailureListener(listener);
     }
 
-    private void OnOcrResult(Java.Lang.Object? value, Bitmap bitmap, RecognitionCapture capture, bool enhanced)
+    private void OnOcrResult(Java.Lang.Object? value, Bitmap bitmap, RecognitionCapture capture)
     {
-        var retryStarted = false;
         try
         {
             if (!IsCurrentCapture(capture.Id) || !IsRecognitionCurrent(capture))
@@ -549,38 +581,19 @@ public sealed class KeywordFlipService : AccessibilityService
                 return;
             }
 
-            if (value is not Text recognized)
+            using var recognized = value as Text;
+            if (recognized is null)
                 throw new InvalidOperationException("OCR returned no text result.");
 
             var text = NormalizeForMatch(recognized.GetText() ?? string.Empty);
             var keywords = GetKeywords();
             var match = FindKeyword(text, keywords);
-            var source = enhanced ? "enhanced OCR" : "original OCR";
-            var matchSource = enhanced ? "增强图 OCR" : "原图 OCR";
             Log.Debug("KeywordFlipService",
-                $"Frame {capture.Id}: window={capture.WindowId}, region={capture.Region}, {bitmap.Width}x{bitmap.Height}, source={source}, chars={text.Length}, match={match is not null}");
-
-            if (match is null && !enhanced)
-            {
-                var retry = CreateEnhancedOcrBitmap(bitmap);
-                try
-                {
-                    StartOcr(capture, retry, enhanced: true);
-                    retryStarted = true;
-                }
-                catch
-                {
-                    retry.Dispose();
-                    throw;
-                }
-                return;
-            }
+                $"Frame {capture.Id}: window={capture.WindowId}, region={capture.Region}, {bitmap.Width}x{bitmap.Height}, source=original OCR, chars={text.Length}, match={match is not null}");
 
             if (match is null)
             {
                 match = FindVisibleWindowKeyword(capture, keywords);
-                source = "accessibility text";
-                matchSource = "无障碍文字";
                 if (match is null)
                 {
                     OnKeywordMiss();
@@ -591,12 +604,12 @@ public sealed class KeywordFlipService : AccessibilityService
             if (!_keywordActive || _lastMatch != match || _lastSwipeWindowId != capture.WindowId)
             {
                 _swipeAttempt = 0;
-                Log.Info("KeywordFlipService", $"Frame {capture.Id}: keyword matched through {source}");
+                Log.Info("KeywordFlipService", $"Frame {capture.Id}: keyword matched through OCR or accessibility text");
             }
             _keywordActive = true;
             _consecutiveKeywordMisses = 0;
             _lastMatch = match;
-            TrySwipeForPersistentKeyword(SystemClock.ElapsedRealtime(), capture, $"「{match}」 · {matchSource}");
+            TrySwipeForPersistentKeyword(SystemClock.ElapsedRealtime(), capture, $"「{match}」");
         }
         catch (Exception exception)
         {
@@ -604,9 +617,8 @@ public sealed class KeywordFlipService : AccessibilityService
         }
         finally
         {
-            bitmap.Dispose();
-            if (!retryStarted)
-                CompleteCapture(capture.Id);
+            ReleaseBitmap(bitmap);
+            CompleteCapture(capture.Id);
         }
     }
 
@@ -675,7 +687,7 @@ public sealed class KeywordFlipService : AccessibilityService
     private void OnKeywordMiss()
     {
         _consecutiveKeywordMisses++;
-        ProcessingLog.Add("未识别到翻页关键词", "原图、增强图和选区内无障碍文字均未命中");
+        ProcessingLog.Add("未识别到翻页关键词", "截图 OCR 和页面无障碍节点文本均未匹配关键词");
         if (_consecutiveKeywordMisses < 2)
             return;
 
@@ -819,39 +831,23 @@ public sealed class KeywordFlipService : AccessibilityService
         return null;
     }
 
-    private static Bitmap CreateEnhancedOcrBitmap(Bitmap bitmap)
+    private static void ReleaseBitmap(Bitmap? bitmap)
     {
-        const int border = 12;
-        var scale = Math.Min(2f, 3072f / Math.Max(bitmap.Width, bitmap.Height));
-        var width = Math.Max(1, (int)Math.Round(bitmap.Width * scale));
-        var height = Math.Max(1, (int)Math.Round(bitmap.Height * scale));
-        var enhanced = Bitmap.CreateBitmap(width + border * 2, height + border * 2, Bitmap.Config.Argb8888!);
+        if (bitmap is null)
+            return;
+
         try
         {
-            using var canvas = new Canvas(enhanced);
-            // Keep the original frame intact and give low-contrast text a second pass.
-            const float red = 0.2126f * 1.42f;
-            const float green = 0.7152f * 1.42f;
-            const float blue = 0.0722f * 1.42f;
-            const float offset = -54f;
-            using var filter = new ColorMatrixColorFilter(new float[]
-            {
-                red, green, blue, 0, offset,
-                red, green, blue, 0, offset,
-                red, green, blue, 0, offset,
-                0, 0, 0, 1, 0
-            });
-            canvas.DrawColor(AndroidColor.Rgb(128, 128, 128));
-            using var paint = new AndroidPaint(PaintFlags.FilterBitmap);
-            paint.SetColorFilter(filter);
-            using var destination = new Android.Graphics.Rect(border, border, width + border, height + border);
-            canvas.DrawBitmap(bitmap, null, destination, paint);
-            return enhanced;
+            if (!bitmap.IsRecycled)
+                bitmap.Recycle();
         }
-        catch
+        catch (Exception exception)
         {
-            enhanced.Dispose();
-            throw;
+            Log.Warn("KeywordFlipService", $"Bitmap pixel release failed: {exception.Message}");
+        }
+        finally
+        {
+            bitmap.Dispose();
         }
     }
 
@@ -895,6 +891,8 @@ public sealed class KeywordFlipService : AccessibilityService
     {
         if (_windowManager is null || _overlay is not null || !Preferences.Get(OverlayVisibleKey, true))
             return;
+        if (SystemClock.ElapsedRealtime() < _nextOverlayRetryAt)
+            return;
 
         var density = Resources?.DisplayMetrics?.Density ?? 1f;
         _overlayLabel = new TextView(this)
@@ -933,28 +931,38 @@ public sealed class KeywordFlipService : AccessibilityService
         try
         {
             _windowManager.AddView(_overlay, _overlayParams);
+            _nextOverlayRetryAt = 0;
         }
-        catch (Exception)
+        catch (Exception exception)
         {
-            _overlay = null;
+            Log.Warn("KeywordFlipService", $"Floating overlay creation failed: {exception}");
+            _nextOverlayRetryAt = SystemClock.ElapsedRealtime() + OverlayRetryDelayMs;
+            RemoveOverlay();
         }
     }
 
     private void RemoveOverlay()
     {
-        if (_overlay is null || _windowManager is null)
-            return;
-        try
-        {
-            _windowManager.RemoveView(_overlay);
-        }
-        catch (Exception)
-        {
-        }
+        var overlay = _overlay;
         _overlay = null;
         _overlayLabel = null;
         _overlayParams = null;
         _overlayCollapsed = false;
+
+        if (overlay is not null)
+        {
+            try
+            {
+                _windowManager?.RemoveView(overlay);
+            }
+            catch (Exception)
+            {
+            }
+            finally
+            {
+                overlay.Dispose();
+            }
+        }
     }
 
     private void UpdateOverlay()
@@ -1095,15 +1103,32 @@ public sealed class KeywordFlipService : AccessibilityService
         }
     }
 
-    private sealed class OcrListener(KeywordFlipService owner, RecognitionCapture capture, Bitmap bitmap, bool enhanced)
+    private sealed class OcrListener(KeywordFlipService owner, RecognitionCapture capture, Bitmap bitmap)
         : Java.Lang.Object, IOnSuccessListener, IOnFailureListener
     {
-        public void OnSuccess(Java.Lang.Object? result) => owner.OnOcrResult(result, bitmap, capture, enhanced);
+        public void OnSuccess(Java.Lang.Object? result)
+        {
+            try
+            {
+                owner.OnOcrResult(result, bitmap, capture);
+            }
+            finally
+            {
+                Dispose();
+            }
+        }
 
         public void OnFailure(Java.Lang.Exception? error)
         {
-            bitmap.Dispose();
-            owner.RecordCaptureFailure(capture.Id, "OCR 识别失败", enhanced ? "增强图识别失败" : "原图识别失败", error?.Message);
+            try
+            {
+                ReleaseBitmap(bitmap);
+                owner.RecordCaptureFailure(capture.Id, "OCR 识别失败", "原图识别失败", error?.Message);
+            }
+            finally
+            {
+                Dispose();
+            }
         }
     }
 
@@ -1139,7 +1164,7 @@ public sealed class KeywordFlipService : AccessibilityService
             if (_disposed)
                 return;
             _disposed = true;
-            _screenshot.Recycle();
+            ReleaseBitmap(_screenshot);
         }
 
         protected override void OnDraw(Canvas canvas)
