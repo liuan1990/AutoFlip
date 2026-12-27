@@ -693,7 +693,7 @@ public sealed class KeywordFlipService : AccessibilityService
         catch (Exception exception)
         {
             Log.Warn("KeywordFlipService", $"Region selector overlay failed: {exception}");
-            selector.DisposeImage();
+            DetachRegionSelector(selector);
             _regionSelectionUntil = 0;
             _regionWindow = null;
             ProcessingLog.Add("无法显示区域框选界面");
@@ -748,17 +748,11 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private void RemoveRegionSelector(bool restoreOverlay)
     {
-        if (_regionSelector is not null)
+        var selector = _regionSelector;
+        _regionSelector = null;
+        if (selector is not null)
         {
-            try
-            {
-                _windowManager?.RemoveView(_regionSelector);
-            }
-            catch (Exception)
-            {
-            }
-            _regionSelector.DisposeImage();
-            _regionSelector = null;
+            DetachRegionSelector(selector);
         }
 
         if (restoreOverlay && Preferences.Get(OverlayVisibleKey, true))
@@ -768,6 +762,24 @@ public sealed class KeywordFlipService : AccessibilityService
             else
                 CreateOverlay();
             UpdateOverlay();
+        }
+    }
+
+    private void DetachRegionSelector(RegionSelectorView selector)
+    {
+        // RemoveView can defer detachment, so stop drawing and handling touches first.
+        selector.ClosePreview();
+        try
+        {
+            _windowManager?.RemoveView(selector);
+        }
+        catch (Java.Lang.IllegalArgumentException)
+        {
+            // The system already removed it, or AddView failed before attaching it.
+        }
+        catch (Exception exception)
+        {
+            Log.Warn("KeywordFlipService", $"Region selector removal failed: {exception}");
         }
     }
 
@@ -1462,14 +1474,13 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private sealed class RegionSelectorView : AndroidView
     {
-        private readonly Bitmap _screenshot;
+        private Bitmap? _screenshot;
         private readonly System.Action<float> _onSave;
         private readonly System.Action _onCancel;
         private readonly AndroidPaint _paint = new(PaintFlags.AntiAlias);
         private float _topRatio;
         private bool _dragging;
         private int _pressedButton;
-        private bool _disposed;
         private AndroidRectF _cancelBounds = new();
         private AndroidRectF _saveBounds = new();
 
@@ -1487,12 +1498,25 @@ public sealed class KeywordFlipService : AccessibilityService
             ContentDescription = "自定义识别区域。拖动水平分界线调整区域高度。";
         }
 
-        public void DisposeImage()
+        public void ClosePreview()
         {
-            if (_disposed)
-                return;
-            _disposed = true;
-            ReleaseBitmap(_screenshot);
+            ReleasePreview();
+            Visibility = ViewStates.Gone;
+        }
+
+        protected override void OnDetachedFromWindow()
+        {
+            ReleasePreview();
+            base.OnDetachedFromWindow();
+        }
+
+        private void ReleasePreview()
+        {
+            var screenshot = _screenshot;
+            _screenshot = null;
+            // Do not recycle pixels previously passed to a hardware Canvas: its
+            // display list may still hold the Java bitmap after the view closes.
+            screenshot?.Dispose();
         }
 
         protected override void OnDraw(Canvas canvas)
@@ -1500,16 +1524,16 @@ public sealed class KeywordFlipService : AccessibilityService
             base.OnDraw(canvas);
             var width = Width;
             var height = Height;
-            if (width <= 0 || height <= 0 || _screenshot.IsRecycled)
+            if (_screenshot is not { } screenshot || width <= 0 || height <= 0)
                 return;
 
             var density = Resources?.DisplayMetrics?.Density ?? 1f;
             var boundaryY = height * _topRatio;
-            var screenRect = new Android.Graphics.Rect(0, 0, width, height);
+            using var screenRect = new Android.Graphics.Rect(0, 0, width, height);
             _paint.Reset();
             _paint.AntiAlias = true;
             _paint.FilterBitmap = true;
-            canvas.DrawBitmap(_screenshot, null, screenRect, _paint);
+            canvas.DrawBitmap(screenshot, null, screenRect, _paint);
 
             _paint.Reset();
             _paint.Color = AndroidColor.Argb(168, 4, 9, 8);
@@ -1601,6 +1625,8 @@ public sealed class KeywordFlipService : AccessibilityService
 
         public override bool OnTouchEvent(MotionEvent? e)
         {
+            if (_screenshot is null)
+                return false;
             if (e is null)
                 return true;
 

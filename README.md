@@ -18,7 +18,7 @@ v1.0.3 主界面，包含关键词、翻页方向、自定义识别区域、计�
 | --- | --- |
 | 应用名称 | 翻页识别（AutoFlip） |
 | 包名 | `cn.codex.autoflip` |
-| 当前版本 | `1.0.7` 本地测试版，Android 版本代码 `8` |
+| 当前版本 | `1.0.8`，Android 版本代码 `9` |
 | 系统要求 | Android 11（API 30）及以上，目标 API 36 |
 | 版本查看 | 滚动到应用首页底部 |
 | 项目许可证 | MIT License |
@@ -62,10 +62,11 @@ Android 系统可能会对无障碍服务、通知、后台运行和屏幕截图
 3. 已开启识别时反复快速切到未选应用、桌面、最近任务、通知栏、键盘、锁屏和分屏，再回到已选应用。前者不应出现新识别或派发手势，后者应重新获取新画面。分别从悬浮条和首页验证自定义框选，并确认未选应用上不会打开框选。
 4. 让设备在原先易出问题的条件下运行，至少覆盖一次原故障出现的时长。期间多次熄屏、解锁，从最近任务划掉 AutoFlip 后返回目标应用，并检查是否需要重开权限。划掉任务不等同于系统设置里的「强行停止」。
 5. 通过 ADB 保存故障前后的日志和服务状态。日志中的 `Accessibility service connected/unbound` 用于区分绑定变化，`poll failed; retry scheduled`、截图超时、OCR 超时用于排查已连接时的停顿。发生故障时先抓日志，再操作权限开关。
+6. 反复打开自定义框选，分别保存、取消和直接切到桌面；然后回到已选应用，确认悬浮条和识别可恢复，且 `adb logcat -b crash -d` 未出现新的 `RegionSelectorView.OnDraw` 崩溃。
 
 ```powershell
 adb devices -l
-adb install -r .\output\AutoFlip-v1.0.7.apk
+adb install -r .\output\AutoFlip-v1.0.8.apk
 adb logcat -v threadtime -s KeywordFlipService AndroidRuntime ActivityManager
 adb shell dumpsys accessibility
 adb shell dumpsys meminfo cn.codex.autoflip
@@ -81,7 +82,7 @@ adb shell dumpsys meminfo cn.codex.autoflip
 dotnet workload install maui-android
 dotnet build .\AutoFlip\AutoFlip.csproj -c Release -f net10.0-android -r android-arm64 -p:AndroidPackageFormats=apk -p:RunAOTCompilation=false
 New-Item -ItemType Directory -Force .\output
-Copy-Item .\AutoFlip\bin\Release\net10.0-android\android-arm64\cn.codex.autoflip-Signed.apk .\output\AutoFlip-v1.0.7.apk
+Copy-Item .\AutoFlip\bin\Release\net10.0-android\android-arm64\cn.codex.autoflip-Signed.apk .\output\AutoFlip-v1.0.8.apk
 ```
 
 上述命令生成 ARM64 测试 APK，默认使用本机 Android 调试证书。覆盖升级要求新旧安装包使用同一签名证书。仓库不包含签名密钥，发布时请使用自己的发布密钥并妥善保管。Windows 上若 AAPT 无法读取含中文的构建路径，可通过 ASCII 盘符映射构建目录。
