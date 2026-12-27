@@ -45,7 +45,6 @@ public sealed class KeywordFlipService : AccessibilityService
     private const string DirectionKey = "autoflip.direction";
     private const string RegionKey = "autoflip.region";
     private const string CustomRegionTopKey = "autoflip.customRegionTopPermille";
-    private const string RegionSelectionRequestedKey = "autoflip.regionSelectionRequested";
     private const string IntervalKey = "autoflip.intervalHalfSeconds";
     private const string SwipeCooldownKey = "autoflip.swipeCooldownHalfSeconds";
     private const string OverlayVisibleKey = "autoflip.overlayVisible";
@@ -56,11 +55,24 @@ public sealed class KeywordFlipService : AccessibilityService
     private const long FailedGestureRetryMs = 1000;
     private const long MinimumCaptureIntervalMs = 500;
     private const long OverlayRetryDelayMs = 3000;
+    private const long ForegroundRetryDelayMs = 30000;
+    private const long RegionSelectionTimeoutMs = 15000;
+    private const string ControlsWindowTitle = "AutoFlip controls";
+    private const string SelectorWindowTitle = "AutoFlip region selector";
     private static KeywordFlipService? _connectedService;
     private readonly Handler _handler = new(Looper.MainLooper!);
-    private readonly IExecutor _screenshotExecutor = Executors.NewSingleThreadExecutor()!;
+    private IExecutorService _screenshotExecutor = Executors.NewSingleThreadExecutor()!;
     private ITextRecognizer? _recognizer;
     private IWindowManager? _windowManager;
+    private PowerManager? _powerManager;
+    private KeyguardManager? _keyguardManager;
+    private string? _savedPackages;
+    private HashSet<string> _allowedPackages = new(StringComparer.Ordinal);
+    private ForegroundWindow? _foregroundWindow;
+    private ForegroundWindow? _regionWindow;
+    private long _regionSelectionUntil;
+    private long _ocrCaptureId;
+    private long _ocrStartedAt;
     private LinearLayout? _overlay;
     private TextView? _overlayLabel;
     private WindowManagerLayoutParams? _overlayParams;
@@ -69,6 +81,8 @@ public sealed class KeywordFlipService : AccessibilityService
     private bool _overlayOnRight;
     private long _nextOverlayRetryAt;
     private bool _foregroundActive;
+    private bool _windowInvalidated;
+    private long _nextForegroundRetryAt;
     private long _lastCaptureAt;
     private long _captureStartedAt;
     private long _captureSequence;
@@ -91,6 +105,8 @@ public sealed class KeywordFlipService : AccessibilityService
         _poll = Poll;
     }
 
+    internal static bool IsConnected => _connectedService is not null;
+
     protected override void OnServiceConnected()
     {
         base.OnServiceConnected();
@@ -100,42 +116,43 @@ public sealed class KeywordFlipService : AccessibilityService
             _connectedService = this;
         }
         _handler.RemoveCallbacks(_poll);
-        _recognizer ??= TextRecognition.GetClient(new ChineseTextRecognizerOptions.Builder().Build());
-        _windowManager = GetSystemService(WindowService)?.JavaCast<IWindowManager>();
+        _powerManager = GetSystemService(PowerService) as PowerManager;
+        _keyguardManager = GetSystemService(KeyguardService) as KeyguardManager;
+        _nextForegroundRetryAt = 0;
         ProcessingLog.Add("无障碍服务已连接");
         Log.Info("KeywordFlipService", "Accessibility service connected");
-        CreateOverlay();
         _handler.Post(_poll);
     }
 
-    internal static void RefreshOverlayAfterResume()
+    // Activity callbacks, window events, polling and gesture dispatch are serialized on the main thread.
+    internal static void RefreshAfterSettingsChange()
     {
         var service = _connectedService;
         if (service is null)
             return;
-
-        service._handler.Post(() =>
-        {
-            if (!ReferenceEquals(_connectedService, service) ||
-                !Preferences.Get(OverlayVisibleKey, true))
-            {
-                return;
-            }
-
-            service._windowManager ??= service.GetSystemService(WindowService)?.JavaCast<IWindowManager>();
-            if (service._overlay is not null && !service._overlay.IsAttachedToWindow)
-                service.RemoveOverlay();
-
-            service.CreateOverlay();
-            if (service._overlay is not null)
-                service._overlay.Visibility = ViewStates.Visible;
-            service.UpdateOverlay();
-        });
+        service._handler.RemoveCallbacks(service._poll);
+        service._handler.Post(service._poll);
     }
 
-    public override void OnAccessibilityEvent(AccessibilityEvent? e)
+    internal static void PrepareRegionSelection() => _connectedService?.RequestRegionSelection();
+
+    public override void OnAccessibilityEvent(AccessibilityEvent? accessibilityEvent)
     {
-        // Screen capture is timer-driven so the service works even when apps emit few events.
+        if (accessibilityEvent is null || !ReferenceEquals(_connectedService, this))
+            return;
+
+        // Invalidate a pending frame even if the user switches away and back between two polls.
+        if (_foregroundWindow is { } target &&
+            ((accessibilityEvent.EventType == EventTypes.WindowStateChanged &&
+              accessibilityEvent.PackageName is { } package && package != PackageName &&
+              (package != target.Package || accessibilityEvent.WindowId != target.Id)) ||
+             (accessibilityEvent.EventType == EventTypes.WindowsChanged &&
+              accessibilityEvent.WindowId == target.Id &&
+              (accessibilityEvent.WindowChanges & (WindowsChange.Removed | WindowsChange.Bounds)) != 0)))
+        {
+            InvalidateWindow();
+        }
+        RefreshAfterSettingsChange();
     }
 
     public override void OnInterrupt()
@@ -143,13 +160,20 @@ public sealed class KeywordFlipService : AccessibilityService
         if (!ReferenceEquals(_connectedService, this))
             return;
 
-        SetRunning(false);
-        ProcessingLog.Add("识别已暂停", "无障碍服务收到系统中断通知");
-        UpdateOverlay();
+        InvalidateWindow();
+        Log.Info("KeywordFlipService", "System interrupted accessibility feedback; recognition remains armed");
+        RefreshAfterSettingsChange();
+    }
+
+    private void InvalidateWindow()
+    {
+        Interlocked.Exchange(ref _activeCaptureId, 0);
+        _windowInvalidated = true;
     }
 
     public override bool OnUnbind(Intent? intent)
     {
+        Log.Info("KeywordFlipService", "Accessibility service unbound");
         StopProcessing();
         return base.OnUnbind(intent);
     }
@@ -163,16 +187,34 @@ public sealed class KeywordFlipService : AccessibilityService
     public override void OnDestroy()
     {
         StopProcessing();
-        _recognizer?.Close();
+        try
+        {
+            _screenshotExecutor.ShutdownNow();
+        }
+        catch (Exception exception)
+        {
+            Log.Warn("KeywordFlipService", $"Screenshot executor cleanup failed: {exception.Message}");
+        }
+        try
+        {
+            _recognizer?.Close();
+        }
+        catch (Exception exception)
+        {
+            Log.Warn("KeywordFlipService", $"OCR cleanup failed: {exception}");
+        }
         base.OnDestroy();
     }
 
     private void StopProcessing()
     {
+        _handler.RemoveCallbacks(_poll);
         if (ReferenceEquals(_connectedService, this))
             _connectedService = null;
-        _handler.RemoveCallbacks(_poll);
         Interlocked.Exchange(ref _activeCaptureId, 0);
+        _windowInvalidated = false;
+        SetForegroundWindow(null);
+        _regionSelectionUntil = 0;
         _activeGestureId = 0;
         _gestureInProgress = false;
         RemoveRegionSelector(restoreOverlay: false);
@@ -185,41 +227,82 @@ public sealed class KeywordFlipService : AccessibilityService
         if (!ReferenceEquals(_connectedService, this))
             return;
 
+        var pollDelay = 400L;
+        try
+        {
+            PollCore(ref pollDelay);
+        }
+        catch (Exception exception)
+        {
+            SetForegroundWindow(null);
+            pollDelay = 1000;
+            Log.Warn("KeywordFlipService", $"Accessibility poll failed; retry scheduled: {exception}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_connectedService, this))
+                _handler.PostDelayed(_poll, pollDelay);
+        }
+    }
+
+    private void PollCore(ref long pollDelay)
+    {
+        if (_windowInvalidated)
+        {
+            _windowInvalidated = false;
+            SetForegroundWindow(null);
+        }
         var running = IsRunning();
-        UpdateForegroundNotification(running);
-        var selectingRegion = Preferences.Get(RegionSelectionRequestedKey, false);
-        var appInForeground = MainActivity.IsForeground;
+        var showOverlay = Preferences.Get(OverlayVisibleKey, true);
+        UpdateForegroundNotification(running && showOverlay && AllowedPackages().Count > 0);
         var now = SystemClock.ElapsedRealtime();
-        if (selectingRegion)
+        if (_ocrCaptureId != 0 && now - _ocrStartedAt >= CaptureTimeoutMs)
         {
-            if (!appInForeground && _regionSelector is null && !_gestureInProgress && Interlocked.Read(ref _activeCaptureId) == 0 &&
-                now - _lastCaptureAt >= MinimumCaptureIntervalMs)
+            CompleteCapture(_ocrCaptureId);
+            _ocrCaptureId = 0;
+            var expiredRecognizer = _recognizer;
+            _recognizer = null;
+            try
             {
-                _lastCaptureAt = now;
-                CaptureRegionSelectorScreen();
+                _screenshotExecutor.ShutdownNow();
+                _screenshotExecutor = Executors.NewSingleThreadExecutor()!;
             }
+            catch (Exception exception)
+            {
+                Log.Warn("KeywordFlipService", $"Timed-out screenshot worker reset failed: {exception.Message}");
+            }
+            try
+            {
+                expiredRecognizer?.Close();
+            }
+            catch (Exception exception)
+            {
+                Log.Warn("KeywordFlipService", $"Timed-out OCR recognizer reset failed: {exception.Message}");
+            }
+            Log.Warn("KeywordFlipService", "Screenshot or OCR timed out; abandoned executor and recognizer reset for recovery");
+            ProcessingLog.Add("识别超时", "已丢弃卡住的截图任务并重置识别器，下一轮继续");
         }
-        else if (Preferences.Get(OverlayVisibleKey, true))
+        if (_regionSelectionUntil != 0 && now >= _regionSelectionUntil && _regionSelector is null)
         {
-            if (_overlay is not null && !_overlay.IsAttachedToWindow)
-                RemoveOverlay();
-            CreateOverlay();
-            if (_overlay is not null)
-                _overlay.Visibility = ViewStates.Visible;
-            UpdateOverlay();
+            Interlocked.Exchange(ref _activeCaptureId, 0);
+            CancelRegionSelection();
+            ProcessingLog.Add("区域框选已取消", "请在 15 秒内切换到已选应用");
         }
-        else
-        {
-            RemoveOverlay();
-        }
+        var selectingRegion = _regionSelectionUntil != 0;
+        SetForegroundWindow(showOverlay || selectingRegion ? ReadForegroundWindow() : null);
 
         var activeCaptureId = Interlocked.Read(ref _activeCaptureId);
         if (activeCaptureId != 0 &&
             now - Interlocked.Read(ref _captureStartedAt) >= CaptureTimeoutMs &&
-            CompleteCapture(activeCaptureId) && !appInForeground)
+            CompleteCapture(activeCaptureId))
         {
             Log.Warn("KeywordFlipService", $"Capture {activeCaptureId} timed out; polling resumed");
             ProcessingLog.Add("处理超时", "截图或识别未在 10 秒内返回，已恢复轮询");
+            if (selectingRegion)
+            {
+                CancelRegionSelection();
+                selectingRegion = false;
+            }
         }
 
         if (_gestureInProgress && now - _gestureStartedAt >= GestureTimeoutMs)
@@ -232,8 +315,27 @@ public sealed class KeywordFlipService : AccessibilityService
             ProcessingLog.Add("手势结果超时", "系统未返回手势结果，1 秒后可重试");
         }
 
-        var pollDelay = 400L;
-        if (!appInForeground && !selectingRegion && running && Preferences.Get(OverlayVisibleKey, true) && !_gestureInProgress &&
+        if (_foregroundWindow is not { } target)
+            return;
+
+        if (selectingRegion)
+        {
+            if (_regionSelector is null && !_gestureInProgress && Interlocked.Read(ref _activeCaptureId) == 0 &&
+                now - _lastCaptureAt >= MinimumCaptureIntervalMs)
+            {
+                _lastCaptureAt = now;
+                CaptureRegionSelectorScreen(target);
+            }
+            return;
+        }
+
+        if (_overlay is not null && !_overlay.IsAttachedToWindow)
+            RemoveOverlay();
+        _windowManager ??= GetSystemService(WindowService)?.JavaCast<IWindowManager>();
+        CreateOverlay();
+        UpdateOverlay();
+
+        if (running && showOverlay && !_gestureInProgress && _ocrCaptureId == 0 &&
             Interlocked.Read(ref _activeCaptureId) == 0)
         {
             var intervalMs = Math.Clamp(Preferences.Get(IntervalKey, 3), 1, 6) * 500L;
@@ -244,15 +346,125 @@ public sealed class KeywordFlipService : AccessibilityService
             if (now >= nextCaptureAt)
             {
                 _lastCaptureAt = now;
-                CaptureScreen();
+                CaptureScreen(target);
             }
             else
             {
                 pollDelay = Math.Clamp(nextCaptureAt - now, 25, pollDelay);
             }
         }
+    }
 
-        _handler.PostDelayed(_poll, pollDelay);
+    private HashSet<string> AllowedPackages()
+    {
+        var current = RecognitionApps.Read();
+        if (!string.Equals(_savedPackages, current, StringComparison.Ordinal))
+        {
+            _savedPackages = current;
+            _allowedPackages = RecognitionApps.Parse(current);
+        }
+        return _allowedPackages;
+    }
+
+    private ForegroundWindow? ReadForegroundWindow()
+    {
+        var allowed = AllowedPackages();
+        if (allowed.Count == 0 || MainActivity.IsForeground ||
+            _powerManager?.IsInteractive != true || _keyguardManager?.IsKeyguardLocked != false)
+            return null;
+
+        var windows = Windows;
+        if (windows is null)
+            return null;
+        try
+        {
+            ForegroundWindow? target = null;
+            int targetLayer = 0;
+            var ownOverlayActive = windows.Any(window => IsOwnOverlay(window) && window.IsActive);
+            foreach (var window in windows)
+            {
+                if (IsOwnOverlay(window))
+                    continue;
+                if (window.Type == AccessibilityWindowType.InputMethod ||
+                    (window.Type != AccessibilityWindowType.Application && (window.IsFocused || window.IsActive)))
+                    return null;
+
+                if (window.Type != AccessibilityWindowType.Application)
+                    continue;
+                if (target is not null || !window.IsFocused ||
+                    (!window.IsActive && !ownOverlayActive))
+                    return null;
+                using var root = window.Root;
+                if (root?.PackageName is not { } package || package == PackageName || !allowed.Contains(package))
+                    return null;
+                using var bounds = new Android.Graphics.Rect();
+                window.GetBoundsInScreen(bounds);
+                if (bounds.Width() <= 0 || bounds.Height() <= 0)
+                    return null;
+                target = new(package, window.Id, bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+                targetLayer = window.Layer;
+            }
+
+            if (target is null)
+                return null;
+
+            // Non-focusable windows can still intercept a swipe; treat windows over the
+            // interior as obstructions, while allowing regular status and navigation bars.
+            var insetY = target.Height / 10;
+            using var obstruction = new Android.Graphics.Rect();
+            foreach (var window in windows)
+            {
+                if (window.Layer <= targetLayer || IsOwnOverlay(window))
+                    continue;
+                window.GetBoundsInScreen(obstruction);
+                if (obstruction.Left < target.Right && obstruction.Right > target.Left &&
+                    obstruction.Top < target.Bottom - insetY && obstruction.Bottom > target.Top + insetY)
+                    return null;
+            }
+
+            return target;
+        }
+        finally
+        {
+            foreach (var window in windows)
+                window.Dispose();
+        }
+    }
+
+    private bool IsOwnOverlay(AccessibilityWindowInfo window) =>
+        window.Type == AccessibilityWindowType.AccessibilityOverlay &&
+        ((_overlay is not null && window.Title == ControlsWindowTitle) ||
+         (_regionSelector is not null && window.Title == SelectorWindowTitle));
+
+    private void SetForegroundWindow(ForegroundWindow? target)
+    {
+        if (_foregroundWindow == target)
+            return;
+
+        _foregroundWindow = target;
+        Interlocked.Exchange(ref _activeCaptureId, 0);
+        ResetKeywordState();
+        if (_regionWindow is not null || _regionSelector is not null)
+            CancelRegionSelection();
+        if (target is null && _overlay is not null)
+            _overlay.Visibility = ViewStates.Gone;
+        else if (_overlay is not null)
+            _overlay.Visibility = ViewStates.Visible;
+    }
+
+    private void ResetKeywordState()
+    {
+        _keywordActive = false;
+        _consecutiveKeywordMisses = 0;
+        _lastMatch = "";
+        _lastSwipeWindowId = null;
+        _swipeAttempt = 0;
+    }
+
+    private sealed record ForegroundWindow(string Package, int Id, int Left, int Top, int Right, int Bottom)
+    {
+        internal int Width => Right - Left;
+        internal int Height => Bottom - Top;
     }
 
     private void UpdateForegroundNotification(bool running)
@@ -262,36 +474,44 @@ public sealed class KeywordFlipService : AccessibilityService
 
         if (!running)
         {
-            StopForeground(StopForegroundFlags.Remove);
             _foregroundActive = false;
+            _nextForegroundRetryAt = 0;
+            try
+            {
+                StopForeground(StopForegroundFlags.Remove);
+            }
+            catch (Exception exception)
+            {
+                Log.Warn("KeywordFlipService", $"Could not remove foreground notification: {exception.Message}");
+            }
             return;
         }
 
+        var now = SystemClock.ElapsedRealtime();
+        if (now < _nextForegroundRetryAt)
+            return;
+
         try
         {
-            if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
+            var manager = GetSystemService(NotificationService) as NotificationManager;
+            using var channel = new NotificationChannel(NotificationChannelId, "关键词翻页", NotificationImportance.Low)
             {
-                var manager = GetSystemService(NotificationService) as NotificationManager;
-                manager?.CreateNotificationChannel(new NotificationChannel(
-                    NotificationChannelId,
-                    "关键词翻页",
-                    NotificationImportance.Low)
-                {
-                    Description = "关键词识别运行期间显示"
-                });
-            }
+                Description = "关键词识别运行期间显示"
+            };
+            manager?.CreateNotificationChannel(channel);
 
-            var openAppIntent = new Intent(this, typeof(MainActivity));
+            using var openAppIntent = new Intent(this, typeof(MainActivity));
             openAppIntent.SetFlags(ActivityFlags.ClearTop | ActivityFlags.SingleTop);
-            var contentIntent = PendingIntent.GetActivity(
+            using var contentIntent = PendingIntent.GetActivity(
                 this,
                 0,
                 openAppIntent,
                 PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable);
-            var notification = new Notification.Builder(this, NotificationChannelId)
+            using var builder = new Notification.Builder(this, NotificationChannelId);
+            using var notification = builder
                 .SetSmallIcon(Android.Resource.Drawable.IcMediaPlay)
-                .SetContentTitle("翻页识别正在运行")
-                .SetContentText("屏幕关键词识别已开启，点按返回控制页")
+                .SetContentTitle("翻页识别已开启")
+                .SetContentText("仅在已选应用位于前台时识别，点按返回控制页")
                 .SetContentIntent(contentIntent)
                 .SetCategory(Notification.CategoryService)
                 .SetOngoing(true)
@@ -299,7 +519,7 @@ public sealed class KeywordFlipService : AccessibilityService
                 .SetShowWhen(false)
                 .Build();
 
-            if (Build.VERSION.SdkInt >= BuildVersionCodes.UpsideDownCake)
+            if (OperatingSystem.IsAndroidVersionAtLeast(34))
                 StartForeground(NotificationId, notification, ForegroundService.TypeSpecialUse);
             else
                 StartForeground(NotificationId, notification);
@@ -308,28 +528,25 @@ public sealed class KeywordFlipService : AccessibilityService
         }
         catch (Exception exception)
         {
+            _nextForegroundRetryAt = now + ForegroundRetryDelayMs;
             Log.Warn("KeywordFlipService", $"Foreground notification failed: {exception.Message}");
         }
     }
 
-    private void CaptureScreen()
+    private void CaptureScreen(ForegroundWindow target)
     {
-        if (Build.VERSION.SdkInt < BuildVersionCodes.R || _recognizer is null)
-            return;
-
-        using var activeWindow = RootInActiveWindow;
-        if (activeWindow?.PackageName == PackageName)
+        if (ReadForegroundWindow() != target)
             return;
 
         var captureId = Interlocked.Increment(ref _captureSequence);
         if (Interlocked.CompareExchange(ref _activeCaptureId, captureId, 0) != 0)
             return;
         Interlocked.Exchange(ref _captureStartedAt, SystemClock.ElapsedRealtime());
-        var capture = new RecognitionCapture(captureId, activeWindow?.WindowId,
+        var capture = new RecognitionCapture(captureId, target,
             Preferences.Get(RegionKey, "Middle"), GetCustomRegionTop(), GetOverlayBounds());
         try
         {
-            TakeScreenshot(0, _screenshotExecutor, new ScreenCaptureCallback(this, capture));
+            RequestScreenshot(target, new ScreenCaptureCallback(this, capture));
         }
         catch (Exception exception)
         {
@@ -337,83 +554,110 @@ public sealed class KeywordFlipService : AccessibilityService
         }
     }
 
-    private void CaptureRegionSelectorScreen()
+    private void RequestScreenshot(ForegroundWindow target, AccessibilityService.ITakeScreenshotCallback callback)
     {
-        if (Build.VERSION.SdkInt < BuildVersionCodes.R || _windowManager is null)
-        {
-            Preferences.Set(RegionSelectionRequestedKey, false);
-            ProcessingLog.Add("当前设备不支持区域框选");
+        if (OperatingSystem.IsAndroidVersionAtLeast(34))
+            TakeScreenshotOfWindow(target.Id, _screenshotExecutor, callback);
+        else
+            TakeScreenshot(0, _screenshotExecutor, callback);
+    }
+
+    private void CaptureRegionSelectorScreen(ForegroundWindow target)
+    {
+        if (ReadForegroundWindow() != target)
             return;
-        }
 
         var captureId = Interlocked.Increment(ref _captureSequence);
         if (Interlocked.CompareExchange(ref _activeCaptureId, captureId, 0) != 0)
             return;
         if (_overlay is not null)
             _overlay.Visibility = ViewStates.Invisible;
+        _regionWindow = target;
         Interlocked.Exchange(ref _captureStartedAt, SystemClock.ElapsedRealtime());
         try
         {
-            TakeScreenshot(0, _screenshotExecutor, new RegionSelectorCaptureCallback(this, captureId));
+            RequestScreenshot(target, new RegionSelectorCaptureCallback(this, captureId, target));
         }
         catch (Exception exception)
         {
-            CompleteCapture(captureId);
             Log.Warn("KeywordFlipService", $"Region selector screenshot request failed: {exception}");
-            FinishRegionSelectorFailure("无法读取屏幕，区域框选已取消");
+            FinishRegionSelectorFailure(captureId, "无法读取屏幕，区域框选已取消");
         }
     }
 
-    private void OnRegionSelectorScreenshot(AccessibilityService.ScreenshotResult result, long captureId)
+    private static Bitmap? ReadScreenshot(AccessibilityService.ScreenshotResult result, bool current)
     {
-        if (!IsCurrentCapture(captureId))
+        using var buffer = result.HardwareBuffer;
+        try
         {
-            result.HardwareBuffer?.Close();
-            return;
+            if (!current || buffer is null)
+                return null;
+            using var hardwareBitmap = Bitmap.WrapHardwareBuffer(buffer, result.ColorSpace);
+            return hardwareBitmap?.Copy(Bitmap.Config.Argb8888!, false);
         }
+        finally
+        {
+            buffer?.Close();
+        }
+    }
 
+    private void OnRegionSelectorScreenshot(AccessibilityService.ScreenshotResult result, long captureId, ForegroundWindow target)
+    {
         Bitmap? screenshot = null;
         try
         {
-            using (var hardwareBitmap = Bitmap.WrapHardwareBuffer(result.HardwareBuffer, result.ColorSpace))
-            {
-                if (hardwareBitmap is not null)
-                    screenshot = hardwareBitmap.Copy(Bitmap.Config.Argb8888!, false);
-            }
-            result.HardwareBuffer?.Close();
+            screenshot = ReadScreenshot(result, IsCurrentCapture(captureId));
             if (screenshot is null)
             {
-                CompleteCapture(captureId);
-                FinishRegionSelectorFailure("屏幕截图为空，区域框选已取消");
+                FinishRegionSelectorFailure(captureId, "屏幕截图为空，区域框选已取消");
                 return;
+            }
+            var (offsetX, offsetY, width, height) = GetScreenshotBounds(screenshot, target);
+            if (offsetX != 0 || offsetY != 0 || width != screenshot.Width || height != screenshot.Height)
+            {
+                var windowBitmap = CopyCrop(screenshot, offsetX, offsetY, width, height, null);
+                ReleaseBitmap(screenshot);
+                screenshot = windowBitmap;
             }
 
             var capturedBitmap = screenshot;
-            screenshot = null;
-            _handler.Post(() =>
-            {
-                if (!IsCurrentCapture(captureId))
-                {
-                    ReleaseBitmap(capturedBitmap);
-                    return;
-                }
-
-                CompleteCapture(captureId);
-                ShowRegionSelector(capturedBitmap);
-            });
+            if (_handler.Post(() => OpenRegionSelector(captureId, target, capturedBitmap)))
+                screenshot = null;
         }
         catch (Exception exception)
         {
             Log.Warn("KeywordFlipService", $"Region selector screenshot failed: {exception}");
-            ReleaseBitmap(screenshot);
-            result.HardwareBuffer?.Close();
-            CompleteCapture(captureId);
-            FinishRegionSelectorFailure("屏幕截图失败，区域框选已取消");
+            FinishRegionSelectorFailure(captureId, "屏幕截图失败，区域框选已取消");
         }
+        finally
+        {
+            ReleaseBitmap(screenshot);
+        }
+    }
+
+    private void OpenRegionSelector(long captureId, ForegroundWindow target, Bitmap bitmap)
+    {
+        try
+        {
+            if (!CompleteCapture(captureId) || _regionWindow != target ||
+                _regionSelectionUntil <= SystemClock.ElapsedRealtime() || ReadForegroundWindow() != target)
+            {
+                ReleaseBitmap(bitmap);
+                return;
+            }
+        }
+        catch (Exception exception)
+        {
+            ReleaseBitmap(bitmap);
+            Log.Warn("KeywordFlipService", $"Region selector validation failed: {exception}");
+            return;
+        }
+        ShowRegionSelector(bitmap);
     }
 
     private void ShowRegionSelector(Bitmap screenshot)
     {
+        _windowManager ??= GetSystemService(WindowService)?.JavaCast<IWindowManager>();
         if (_windowManager is null || _regionSelector is not null)
         {
             ReleaseBitmap(screenshot);
@@ -438,6 +682,7 @@ public sealed class KeywordFlipService : AccessibilityService
         {
             Gravity = GravityFlags.Top | GravityFlags.Left
         };
+        layout.Title = SelectorWindowTitle;
 
         try
         {
@@ -449,7 +694,8 @@ public sealed class KeywordFlipService : AccessibilityService
         {
             Log.Warn("KeywordFlipService", $"Region selector overlay failed: {exception}");
             selector.DisposeImage();
-            Preferences.Set(RegionSelectionRequestedKey, false);
+            _regionSelectionUntil = 0;
+            _regionWindow = null;
             ProcessingLog.Add("无法显示区域框选界面");
             if (_overlay is not null)
                 _overlay.Visibility = ViewStates.Visible;
@@ -460,10 +706,16 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private void OnRegionSelectorSaved(float topRatio)
     {
+        if (_regionWindow is not { } target || ReadForegroundWindow() != target)
+        {
+            CancelRegionSelection();
+            return;
+        }
         var topPermille = Math.Clamp((int)Math.Round(topRatio * 1000), 10, 990);
         Preferences.Set(CustomRegionTopKey, topPermille);
         Preferences.Set(RegionKey, "Custom");
-        Preferences.Set(RegionSelectionRequestedKey, false);
+        _regionSelectionUntil = 0;
+        _regionWindow = null;
         ProcessingLog.Add("已保存自定义识别区域", $"底部 {(1000 - topPermille) / 10d:0.#}% 屏高");
         RemoveRegionSelector(restoreOverlay: true);
         UpdateOverlay();
@@ -471,22 +723,26 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private void OnRegionSelectorCancelled()
     {
-        Preferences.Set(RegionSelectionRequestedKey, false);
+        CancelRegionSelection();
         ProcessingLog.Add("已取消区域框选");
-        RemoveRegionSelector(restoreOverlay: true);
     }
 
-    private void FinishRegionSelectorFailure(string message, string detail = "")
+    private void CancelRegionSelection()
+    {
+        _regionSelectionUntil = 0;
+        _regionWindow = null;
+        RemoveRegionSelector(restoreOverlay: _foregroundWindow is not null);
+    }
+
+    private void FinishRegionSelectorFailure(long captureId, string message, string detail = "")
     {
         _handler.Post(() =>
         {
-            if (!ReferenceEquals(_connectedService, this))
+            if (!CompleteCapture(captureId) || !ReferenceEquals(_connectedService, this))
                 return;
 
-            Preferences.Set(RegionSelectionRequestedKey, false);
+            CancelRegionSelection();
             ProcessingLog.Add(message, detail);
-            RemoveRegionSelector(restoreOverlay: true);
-            CreateOverlay();
         });
     }
 
@@ -517,39 +773,24 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private void OnScreenshot(AccessibilityService.ScreenshotResult result, RecognitionCapture capture)
     {
-        using var buffer = result.HardwareBuffer;
         Bitmap? crop = null;
         try
         {
-            if (!IsCurrentCapture(capture.Id))
-                return;
-            if (MainActivity.IsForeground)
+            var source = ReadScreenshot(result, IsCurrentCapture(capture.Id));
+            if (source is null)
             {
-                CompleteCapture(capture.Id);
+                RecordCaptureFailure(capture.Id, "截图失败", "系统未返回图像", null);
                 return;
             }
-
-            using var hardware = Bitmap.WrapHardwareBuffer(buffer, result.ColorSpace);
-            var source = hardware?.Copy(Bitmap.Config.Argb8888!, false)
-                ?? throw new InvalidOperationException("Screenshot bitmap is unavailable.");
             try
             {
-                var (top, height) = RecognitionRegion.GetCrop(source.Height, capture.Region, capture.CustomTop);
-                crop = Bitmap.CreateBitmap(source.Width, height, Bitmap.Config.Argb8888!);
-                using (var canvas = new Canvas(crop))
-                {
-                    using var sourceRect = new Android.Graphics.Rect(0, top, source.Width, top + height);
-                    using var cropRect = new Android.Graphics.Rect(0, 0, source.Width, height);
-                    canvas.DrawBitmap(source, sourceRect, cropRect, null);
-                    if (capture.OverlayBounds is { } bounds)
-                    {
-                        using var paint = new AndroidPaint { Color = AndroidColor.Black };
-                        canvas.DrawRect(bounds.Left, bounds.Top - top, bounds.Right, bounds.Bottom - top, paint);
-                    }
-                }
-
-                StartOcr(capture with { Width = source.Width, Height = source.Height }, crop);
-                crop = null;
+                var (offsetX, offsetY, width, windowHeight) = GetScreenshotBounds(source, capture.Target);
+                var (top, height) = RecognitionRegion.GetCrop(windowHeight, capture.Region, capture.CustomTop);
+                var mask = OperatingSystem.IsAndroidVersionAtLeast(34) ? null : capture.OverlayBounds;
+                crop = CopyCrop(source, offsetX, offsetY + top, width, height, mask);
+                var image = crop;
+                if (_handler.Post(() => StartOcr(capture, image)))
+                    crop = null;
             }
             finally
             {
@@ -558,21 +799,90 @@ public sealed class KeywordFlipService : AccessibilityService
         }
         catch (Exception exception)
         {
-            ReleaseBitmap(crop);
             RecordCaptureFailure(capture.Id, "截图裁剪或 OCR 初始化失败", exception.GetType().Name, exception.Message);
+        }
+        finally
+        {
+            ReleaseBitmap(crop);
+        }
+    }
+
+    private static (int X, int Y, int Width, int Height) GetScreenshotBounds(Bitmap source, ForegroundWindow target)
+    {
+        if (OperatingSystem.IsAndroidVersionAtLeast(34))
+        {
+            if (source.Width != target.Width || source.Height != target.Height)
+                throw new InvalidOperationException("Window size changed during capture.");
+            return (0, 0, source.Width, source.Height);
+        }
+
+        if (target.Left < 0 || target.Top < 0 || target.Right > source.Width || target.Bottom > source.Height)
+            throw new InvalidOperationException("Target window is outside the captured display.");
+        return (target.Left, target.Top, target.Width, target.Height);
+    }
+
+    private static Bitmap CopyCrop(Bitmap source, int x, int y, int width, int height,
+        (int Left, int Top, int Right, int Bottom)? mask)
+    {
+        var crop = Bitmap.CreateBitmap(width, height, Bitmap.Config.Argb8888!);
+        try
+        {
+            using var canvas = new Canvas(crop);
+            using var sourceRect = new Android.Graphics.Rect(x, y, x + width, y + height);
+            using var cropRect = new Android.Graphics.Rect(0, 0, width, height);
+            canvas.DrawBitmap(source, sourceRect, cropRect, null);
+            if (mask is { } bounds)
+            {
+                using var paint = new AndroidPaint { Color = AndroidColor.Black };
+                canvas.DrawRect(bounds.Left - x, bounds.Top - y, bounds.Right - x, bounds.Bottom - y, paint);
+            }
+            return crop;
+        }
+        catch
+        {
+            ReleaseBitmap(crop);
+            throw;
         }
     }
 
     private void StartOcr(RecognitionCapture capture, Bitmap bitmap)
     {
-        var recognizer = _recognizer ?? throw new InvalidOperationException("OCR is unavailable.");
-        var listener = new OcrListener(this, capture, bitmap);
-        recognizer.Process(InputImage.FromBitmap(bitmap, 0))
-            .AddOnSuccessListener(listener)
-            .AddOnFailureListener(listener);
+        var submitted = false;
+        try
+        {
+            if (!IsCurrentCapture(capture.Id) || !IsRecognitionCurrent(capture) || _ocrCaptureId != 0)
+                return;
+
+            if (_recognizer is null)
+            {
+                using var builder = new ChineseTextRecognizerOptions.Builder();
+                using var options = builder.Build();
+                _recognizer = TextRecognition.GetClient(options)
+                    ?? throw new InvalidOperationException("OCR is unavailable.");
+            }
+
+            using var image = InputImage.FromBitmap(bitmap, 0);
+            _recognizer.Process(image).AddOnCompleteListener(new OcrListener(this, capture, bitmap));
+            _ocrCaptureId = capture.Id;
+            _ocrStartedAt = SystemClock.ElapsedRealtime();
+            submitted = true;
+        }
+        catch (Exception exception)
+        {
+            RecordCaptureFailure(capture.Id, "OCR 初始化失败", exception.GetType().Name, exception.Message);
+            _recognizer = null;
+        }
+        finally
+        {
+            if (!submitted)
+            {
+                ReleaseBitmap(bitmap);
+                CompleteCapture(capture.Id);
+            }
+        }
     }
 
-    private void OnOcrResult(Java.Lang.Object? value, Bitmap bitmap, RecognitionCapture capture)
+    private void OnOcrCompleted(Android.Gms.Tasks.Task task, Bitmap bitmap, RecognitionCapture capture)
     {
         try
         {
@@ -581,7 +891,12 @@ public sealed class KeywordFlipService : AccessibilityService
                 return;
             }
 
-            using var recognized = value as Text;
+            if (!task.IsSuccessful)
+            {
+                RecordCaptureFailure(capture.Id, "OCR 识别失败", "图像识别未完成", task.Exception?.Message);
+                return;
+            }
+            using var recognized = task.Result as Text;
             if (recognized is null)
                 throw new InvalidOperationException("OCR returned no text result.");
 
@@ -589,7 +904,7 @@ public sealed class KeywordFlipService : AccessibilityService
             var keywords = GetKeywords();
             var match = FindKeyword(text, keywords);
             Log.Debug("KeywordFlipService",
-                $"Frame {capture.Id}: window={capture.WindowId}, region={capture.Region}, {bitmap.Width}x{bitmap.Height}, source=original OCR, chars={text.Length}, match={match is not null}");
+                $"Frame {capture.Id}: window={capture.Target.Id}, region={capture.Region}, {bitmap.Width}x{bitmap.Height}, source=original OCR, chars={text.Length}, match={match is not null}");
 
             if (match is null)
             {
@@ -601,7 +916,7 @@ public sealed class KeywordFlipService : AccessibilityService
                 }
             }
 
-            if (!_keywordActive || _lastMatch != match || _lastSwipeWindowId != capture.WindowId)
+            if (!_keywordActive || _lastMatch != match || _lastSwipeWindowId != capture.Target.Id)
             {
                 _swipeAttempt = 0;
                 Log.Info("KeywordFlipService", $"Frame {capture.Id}: keyword matched through OCR or accessibility text");
@@ -617,6 +932,8 @@ public sealed class KeywordFlipService : AccessibilityService
         }
         finally
         {
+            if (_ocrCaptureId == capture.Id)
+                _ocrCaptureId = 0;
             ReleaseBitmap(bitmap);
             CompleteCapture(capture.Id);
         }
@@ -624,23 +941,32 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private bool IsRecognitionCurrent(RecognitionCapture capture)
     {
-        if (MainActivity.IsForeground || !IsRunning() || !Preferences.Get(OverlayVisibleKey, true) ||
-            Preferences.Get(RegionSelectionRequestedKey, false) ||
+        if (!ReferenceEquals(_connectedService, this) || !IsRunning() || !Preferences.Get(OverlayVisibleKey, true) ||
+            _regionSelectionUntil != 0 ||
             Preferences.Get(RegionKey, "Middle") != capture.Region ||
             (capture.Region == "Custom" && GetCustomRegionTop() != capture.CustomTop))
             return false;
 
-        using var window = RootInActiveWindow;
-        return window?.PackageName != PackageName && window?.WindowId == capture.WindowId;
+        if (_foregroundWindow != capture.Target)
+            return false;
+
+        var currentTarget = ReadForegroundWindow();
+        if (currentTarget == capture.Target)
+            return true;
+
+        SetForegroundWindow(currentTarget);
+        return false;
     }
 
     private string? FindVisibleWindowKeyword(RecognitionCapture capture, string[] keywords)
     {
         using var root = RootInActiveWindow;
-        if (root is null || root.WindowId != capture.WindowId)
+        var target = capture.Target;
+        if (root is null || root.WindowId != target.Id || root.PackageName != target.Package)
             return null;
 
-        var (top, height) = RecognitionRegion.GetCrop(capture.Height, capture.Region, capture.CustomTop);
+        var (top, height) = RecognitionRegion.GetCrop(target.Height, capture.Region, capture.CustomTop);
+        top += target.Top;
         using var bounds = new Android.Graphics.Rect();
         var nodesRemaining = 120;
         return FindInNode(root);
@@ -654,7 +980,8 @@ public sealed class KeywordFlipService : AccessibilityService
             node.GetBoundsInScreen(bounds);
             // A node can represent an entire container; only use labels contained in the crop.
             if (bounds.Top >= top && bounds.Bottom <= top + height &&
-                bounds.Width() > 0 && bounds.Height() > 0 && bounds.Right > 0 && bounds.Left < capture.Width)
+                bounds.Width() > 0 && bounds.Height() > 0 && bounds.Left >= target.Left && bounds.Right <= target.Right &&
+                node.PackageName == target.Package)
             {
                 var match = FindKeyword(NormalizeForMatch(node.Text ?? string.Empty), keywords)
                     ?? FindKeyword(NormalizeForMatch(node.ContentDescription ?? string.Empty), keywords);
@@ -678,10 +1005,18 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private void RecordCaptureFailure(long captureId, string title, string reason, string? message)
     {
-        if (!CompleteCapture(captureId) || MainActivity.IsForeground)
-            return;
-        Log.Warn("KeywordFlipService", $"Frame {captureId}: {title}: {message ?? "unknown error"}");
-        ProcessingLog.Add(title, $"{reason}，下一轮继续识别");
+        if (Looper.MyLooper() == Looper.MainLooper)
+            Record();
+        else
+            _handler.Post(Record);
+
+        void Record()
+        {
+            if (!CompleteCapture(captureId) || _foregroundWindow is null || MainActivity.IsForeground)
+                return;
+            Log.Warn("KeywordFlipService", $"Frame {captureId}: {title}: {message ?? "unknown error"}");
+            ProcessingLog.Add(title, $"{reason}，下一轮继续识别");
+        }
     }
 
     private void OnKeywordMiss()
@@ -702,6 +1037,9 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private void TrySwipeForPersistentKeyword(long now, RecognitionCapture capture, string matchDetail)
     {
+        if (!IsCurrentCapture(capture.Id) || !IsRecognitionCurrent(capture))
+            return;
+
         if (_gestureInProgress)
         {
             ProcessingLog.Add("命中翻页关键词，等待手势结果", matchDetail);
@@ -714,8 +1052,9 @@ public sealed class KeywordFlipService : AccessibilityService
             return;
         }
 
-        var width = capture.Width;
-        var height = capture.Height;
+        var target = capture.Target;
+        float X(float ratio) => target.Left + target.Width * ratio;
+        float Y(float ratio) => target.Top + target.Height * ratio;
         var direction = Preferences.Get(DirectionKey, "Up");
         var (crossAxis, nearEdge, farEdge, duration) = direction == "Up"
             ? (_swipeAttempt % 2 == 0 ? 0.18f : 0.82f, 0.60f, 0.40f, 220)
@@ -729,20 +1068,20 @@ public sealed class KeywordFlipService : AccessibilityService
         switch (direction)
         {
             case "Down":
-                path.MoveTo(width * crossAxis, height * farEdge);
-                path.LineTo(width * crossAxis, height * nearEdge);
+                path.MoveTo(X(crossAxis), Y(farEdge));
+                path.LineTo(X(crossAxis), Y(nearEdge));
                 break;
             case "Left":
-                path.MoveTo(width * nearEdge, height * crossAxis);
-                path.LineTo(width * (1 - nearEdge), height * crossAxis);
+                path.MoveTo(X(nearEdge), Y(crossAxis));
+                path.LineTo(X(1 - nearEdge), Y(crossAxis));
                 break;
             case "Right":
-                path.MoveTo(width * (1 - nearEdge), height * crossAxis);
-                path.LineTo(width * nearEdge, height * crossAxis);
+                path.MoveTo(X(1 - nearEdge), Y(crossAxis));
+                path.LineTo(X(nearEdge), Y(crossAxis));
                 break;
             default:
-                path.MoveTo(width * crossAxis, height * nearEdge);
-                path.LineTo(width * crossAxis, height * farEdge);
+                path.MoveTo(X(crossAxis), Y(nearEdge));
+                path.LineTo(X(crossAxis), Y(farEdge));
                 break;
         }
 
@@ -750,7 +1089,7 @@ public sealed class KeywordFlipService : AccessibilityService
         _activeGestureId = gestureId;
         _gestureInProgress = true;
         _gestureStartedAt = now;
-        _lastSwipeWindowId = capture.WindowId;
+        _lastSwipeWindowId = target.Id;
         var attempt = ++_swipeAttempt;
         ProcessingLog.Add("命中翻页关键词", matchDetail);
         try
@@ -759,6 +1098,12 @@ public sealed class KeywordFlipService : AccessibilityService
             using var stroke = new GestureDescription.StrokeDescription(path, 0, duration);
             builder.AddStroke(stroke);
             using var gesture = builder.Build() ?? throw new InvalidOperationException("Gesture creation failed.");
+            if (!IsRecognitionCurrent(capture))
+            {
+                _gestureInProgress = false;
+                _activeGestureId = 0;
+                return;
+            }
             var accepted = DispatchGesture(gesture, new SwipeResultCallback(this, gestureId), _handler);
             if (accepted)
             {
@@ -927,6 +1272,7 @@ public sealed class KeywordFlipService : AccessibilityService
             X = (int)(12 * density),
             Y = (int)(260 * density)
         };
+        _overlayParams.Title = ControlsWindowTitle;
 
         try
         {
@@ -1027,17 +1373,23 @@ public sealed class KeywordFlipService : AccessibilityService
     {
         var running = !IsRunning();
         SetRunning(running);
+        Interlocked.Exchange(ref _activeCaptureId, 0);
         ProcessingLog.Add(running ? "已开启识别" : "已暂停识别");
         _nextSwipeAllowedAt = 0;
-        _keywordActive = false;
-        _consecutiveKeywordMisses = 0;
+        ResetKeywordState();
         UpdateOverlay();
+        RefreshAfterSettingsChange();
     }
 
     private void RequestRegionSelection()
     {
-        Preferences.Set(RegionSelectionRequestedKey, true);
+        if (AllowedPackages().Count == 0)
+            return;
+
+        Interlocked.Exchange(ref _activeCaptureId, 0);
+        _regionSelectionUntil = SystemClock.ElapsedRealtime() + RegionSelectionTimeoutMs;
         ProcessingLog.Add("正在准备区域框选");
+        RefreshAfterSettingsChange();
     }
 
     private static bool IsRunning() => Preferences.Get(RunningKey, false);
@@ -1050,35 +1402,28 @@ public sealed class KeywordFlipService : AccessibilityService
             .Where(value => value.Length > 0)
             .ToArray();
 
-    private sealed class RegionSelectorCaptureCallback(KeywordFlipService owner, long captureId)
+    private sealed class RegionSelectorCaptureCallback(KeywordFlipService owner, long captureId, ForegroundWindow target)
         : Java.Lang.Object, AccessibilityService.ITakeScreenshotCallback
     {
         public void OnSuccess(AccessibilityService.ScreenshotResult? screenshot)
         {
             if (screenshot is null)
             {
-                if (!owner.IsCurrentCapture(captureId))
-                    return;
-                owner.CompleteCapture(captureId);
-                owner.FinishRegionSelectorFailure("系统未返回截图，区域框选已取消");
+                owner.FinishRegionSelectorFailure(captureId, "系统未返回截图，区域框选已取消");
                 return;
             }
 
-            owner.OnRegionSelectorScreenshot(screenshot, captureId);
+            owner.OnRegionSelectorScreenshot(screenshot, captureId, target);
         }
 
         public void OnFailure(int errorCode)
         {
-            if (!owner.IsCurrentCapture(captureId))
-                return;
-            owner.CompleteCapture(captureId);
-            Log.Warn("KeywordFlipService", $"Region selector screenshot failed with error {errorCode}");
-            owner.FinishRegionSelectorFailure("框选截图失败", DescribeScreenshotError(errorCode));
+            owner.FinishRegionSelectorFailure(captureId, "框选截图失败", DescribeScreenshotError(errorCode));
         }
     }
 
-    private sealed record RecognitionCapture(long Id, int? WindowId, string Region, int CustomTop,
-        (int Left, int Top, int Right, int Bottom)? OverlayBounds, int Width = 0, int Height = 0);
+    private sealed record RecognitionCapture(long Id, ForegroundWindow Target, string Region, int CustomTop,
+        (int Left, int Top, int Right, int Bottom)? OverlayBounds);
 
     private sealed class ScreenCaptureCallback(KeywordFlipService owner, RecognitionCapture capture)
         : Java.Lang.Object, AccessibilityService.ITakeScreenshotCallback
@@ -1095,35 +1440,18 @@ public sealed class KeywordFlipService : AccessibilityService
 
         public void OnFailure(int errorCode)
         {
-            if (!owner.CompleteCapture(capture.Id) || MainActivity.IsForeground)
-                return;
-
-            Log.Warn("KeywordFlipService", $"Frame {capture.Id}: screenshot failed with error {errorCode}");
-            ProcessingLog.Add("截图失败", $"{DescribeScreenshotError(errorCode)}，本轮未执行 OCR");
+            owner.RecordCaptureFailure(capture.Id, "截图失败", DescribeScreenshotError(errorCode), $"Android error {errorCode}");
         }
     }
 
     private sealed class OcrListener(KeywordFlipService owner, RecognitionCapture capture, Bitmap bitmap)
-        : Java.Lang.Object, IOnSuccessListener, IOnFailureListener
+        : Java.Lang.Object, IOnCompleteListener
     {
-        public void OnSuccess(Java.Lang.Object? result)
+        public void OnComplete(Android.Gms.Tasks.Task task)
         {
             try
             {
-                owner.OnOcrResult(result, bitmap, capture);
-            }
-            finally
-            {
-                Dispose();
-            }
-        }
-
-        public void OnFailure(Java.Lang.Exception? error)
-        {
-            try
-            {
-                ReleaseBitmap(bitmap);
-                owner.RecordCaptureFailure(capture.Id, "OCR 识别失败", "原图识别失败", error?.Message);
+                owner.OnOcrCompleted(task, bitmap, capture);
             }
             finally
             {

@@ -55,6 +55,17 @@
                 </Grid>
             </VerticalStackLayout>
 
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <VerticalStackLayout Spacing="4" VerticalOptions="Center">
+                    <Label Text="识别应用" FontSize="15" FontAttributes="Bold" TextColor="#26352F" />
+                    <Label x:Name="RecognitionAppsLabel" Text="尚未选择应用，识别不会运行"
+                           FontSize="12" TextColor="#68766F" />
+                </VerticalStackLayout>
+                <Button Grid.Column="1" Text="选择应用" Clicked="OnChooseAppsClicked"
+                        BackgroundColor="White" TextColor="#176B56" BorderColor="#B9D1C7"
+                        BorderWidth="1" CornerRadius="5" HeightRequest="48" />
+            </Grid>
+
             <VerticalStackLayout Spacing="8">
                 <Label Text="识别频率" FontSize="15" FontAttributes="Bold" TextColor="#26352F" />
                 <Grid ColumnDefinitions="*,Auto" VerticalOptions="Center">

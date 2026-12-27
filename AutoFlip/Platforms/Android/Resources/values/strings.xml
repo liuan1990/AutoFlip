@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="accessibility_service_description">截取当前屏幕并识别关键词，在命中时执行翻页手势。</string>
+    <string name="accessibility_service_description">仅在你选定的应用位于前台时读取窗口和识别关键词，命中后执行翻页手势。</string>
 </resources>

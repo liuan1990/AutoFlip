@@ -14,7 +14,6 @@ public partial class MainPage : ContentPage
     private const string KeywordsKey = "autoflip.keywords";
     private const string DirectionKey = "autoflip.direction";
     private const string RegionKey = "autoflip.region";
-    private const string RegionSelectionRequestedKey = "autoflip.regionSelectionRequested";
     private const string IntervalKey = "autoflip.intervalHalfSeconds";
     private const string SwipeCooldownKey = "autoflip.swipeCooldownHalfSeconds";
     private const string OverlayVisibleKey = "autoflip.overlayVisible";
@@ -26,7 +25,7 @@ public partial class MainPage : ContentPage
     private IDispatcherTimer? _refreshTimer;
     private long _logRevision = -1;
     private bool _logExpanded;
-    private bool? _accessibilityEnabled;
+    private (bool Enabled, bool Connected)? _accessibilityStatus;
 
     public MainPage()
     {
@@ -44,6 +43,7 @@ public partial class MainPage : ContentPage
         UpdateDirectionButtons();
         UpdateRegionButtons();
         UpdateRunButton();
+        UpdateRecognitionAppsLabel();
     }
 
     protected override void OnAppearing()
@@ -103,8 +103,13 @@ public partial class MainPage : ContentPage
     private void UpdateSwipeCooldownLabel(double cooldown) =>
         SwipeCooldownLabel.Text = $"{cooldown:0.#} 秒";
 
-    private void OnOverlayToggled(object? sender, ToggledEventArgs e) =>
+    private void OnOverlayToggled(object? sender, ToggledEventArgs e)
+    {
         Preferences.Set(OverlayVisibleKey, e.Value);
+#if ANDROID
+        KeywordFlipService.RefreshAfterSettingsChange();
+#endif
+    }
 
     private void OnRegionClicked(object? sender, EventArgs e)
     {
@@ -125,9 +130,72 @@ public partial class MainPage : ContentPage
             return;
         }
 
-        Preferences.Set(RegionSelectionRequestedKey, true);
-        ProcessingLog.Add("正在准备区域框选");
+#if ANDROID
+        if (!KeywordFlipService.IsConnected || RecognitionApps.Read().Length == 0)
+        {
+            await DisplayAlertAsync("暂不能框选", "请等待无障碍服务连接，并先选择要识别的应用。", "知道了");
+            return;
+        }
+
+        if (!await DisplayAlertAsync("自定义框选",
+                "继续后请在 15 秒内切换到已选应用；也可直接在目标应用里长按悬浮条框选。", "继续", "取消"))
+            return;
+
+        KeywordFlipService.PrepareRegionSelection();
         Platform.CurrentActivity?.MoveTaskToBack(true);
+#endif
+    }
+
+    private void UpdateRecognitionAppsLabel()
+    {
+#if ANDROID
+        var count = RecognitionApps.Parse(RecognitionApps.Read()).Count;
+        RecognitionAppsLabel.Text = count == 0 ? "尚未选择应用，识别不会运行" : $"已选 {count} 个应用 · 仅在它们位于前台时识别";
+#endif
+    }
+
+    private async void OnChooseAppsClicked(object? sender, EventArgs e)
+    {
+#if ANDROID
+        if (Platform.CurrentActivity is not { } activity)
+            return;
+
+        try
+        {
+            var apps = await Task.Run(() => RecognitionApps.List(Platform.AppContext));
+            if (!MainActivity.IsForeground || activity.IsFinishing || activity.IsDestroyed)
+                return;
+            if (apps.Count == 0)
+            {
+                await DisplayAlertAsync("没有可选应用", "没有找到可以从启动器打开的应用。", "知道了");
+                return;
+            }
+
+            var saved = RecognitionApps.Parse(RecognitionApps.Read());
+            var labels = apps.Select(app => $"{app.Label}\n{app.Package}").ToArray();
+            var selected = apps.Select(app => saved.Contains(app.Package)).ToArray();
+            using var builder = new Android.App.AlertDialog.Builder(activity);
+            builder.SetTitle("选择允许识别的应用");
+            builder.SetMultiChoiceItems(labels, selected, (_, args) => selected[args.Which] = args.IsChecked);
+            builder.SetNegativeButton("取消", (_, _) => { });
+            builder.SetPositiveButton("保存", (_, _) =>
+            {
+                var packages = apps.Where((_, index) => selected[index]).Select(app => app.Package).ToArray();
+                RecognitionApps.Save(packages);
+                if (packages.Length == 0)
+                    Preferences.Set(RunningKey, false);
+                KeywordFlipService.RefreshAfterSettingsChange();
+                UpdateRecognitionAppsLabel();
+                UpdateRunButton();
+            });
+            builder.Show();
+        }
+        catch (Exception exception)
+        {
+            Android.Util.Log.Warn("KeywordFlipService", $"Could not load recognition app picker: {exception}");
+            await DisplayAlertAsync("无法读取应用列表", "请稍后重新打开应用列表。", "知道了");
+        }
+#endif
     }
 
     private void OnRefreshTick(object? sender, EventArgs e)
@@ -205,6 +273,13 @@ public partial class MainPage : ContentPage
 
     private async void OnRunClicked(object? sender, EventArgs e)
     {
+#if ANDROID
+        if (RecognitionApps.Read().Length == 0)
+        {
+            OnChooseAppsClicked(sender, e);
+            return;
+        }
+#endif
         var isRunning = Preferences.Get(RunningKey, false);
         if (!isRunning)
         {
@@ -222,6 +297,11 @@ public partial class MainPage : ContentPage
                 OnServiceClicked(sender, e);
                 return;
             }
+            if (!KeywordFlipService.IsConnected)
+            {
+                await DisplayAlertAsync("等待无障碍服务连接", "系统开关已启用，但服务还没有连接。请稍后刷新状态。", "知道了");
+                return;
+            }
 #endif
             Preferences.Set(KeywordsKey, string.Join(",", keywords));
             Preferences.Set(RunningKey, true);
@@ -233,6 +313,9 @@ public partial class MainPage : ContentPage
             ProcessingLog.Add("已暂停识别");
         }
 
+#if ANDROID
+        KeywordFlipService.RefreshAfterSettingsChange();
+#endif
         UpdateRunButton();
         UpdateProcessingLog();
         RefreshServiceStatus();
@@ -265,9 +348,12 @@ public partial class MainPage : ContentPage
     private void UpdateRunButton()
     {
         var running = Preferences.Get(RunningKey, false);
+#if ANDROID
+        running &= RecognitionApps.Read().Length != 0;
+#endif
         RunButton.Text = running ? "暂停识别" : "开始识别";
         RunButton.BackgroundColor = running ? Color.FromArgb("#B54D3D") : Color.FromArgb("#16866A");
-        StatusBadge.Text = running ? "识别中" : "未启动";
+        StatusBadge.Text = running ? "已开启" : "未启动";
         StatusBadge.TextColor = running ? Color.FromArgb("#176B56") : Color.FromArgb("#65736E");
         StatusBadge.BackgroundColor = running ? Color.FromArgb("#D9EEE6") : Color.FromArgb("#E4EAE7");
     }
@@ -276,14 +362,18 @@ public partial class MainPage : ContentPage
     {
 #if ANDROID
         var enabled = IsAccessibilityServiceEnabled();
-        if (_accessibilityEnabled == enabled)
+        var connected = KeywordFlipService.IsConnected;
+        if (_accessibilityStatus == (enabled, connected))
             return;
 
-        _accessibilityEnabled = enabled;
-        ServiceDot.Color = enabled ? Color.FromArgb("#16866A") : Color.FromArgb("#E3A63B");
-        ServiceStatus.Text = enabled
-            ? "无障碍服务已启用，可在悬浮窗暂停或继续"
-            : "需先启用系统无障碍服务，之后可在悬浮窗暂停或继续";
+        _accessibilityStatus = (enabled, connected);
+        ServiceDot.Color = connected ? Color.FromArgb("#16866A") : Color.FromArgb("#E3A63B");
+        ServiceStatus.Text = (enabled, connected) switch
+        {
+            (true, true) => "无障碍服务已连接；仅在已选应用中识别",
+            (true, false) => "系统开关已启用，正在等待无障碍服务连接",
+            _ => "请先在系统设置中启用无障碍服务"
+        };
         ServiceButton.Text = enabled ? "管理无障碍服务" : "开启无障碍服务";
 #endif
     }

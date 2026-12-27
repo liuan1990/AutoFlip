@@ -30,7 +30,7 @@ public class MainActivity : MauiAppCompatActivity
     {
         _isForeground = true;
         base.OnResume();
-        KeywordFlipService.RefreshOverlayAfterResume();
+        KeywordFlipService.RefreshAfterSettingsChange();
         if (Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault()?.Page is MainPage page)
             page.ContinueAppUpdate();
     }
@@ -39,6 +39,7 @@ public class MainActivity : MauiAppCompatActivity
     {
         _isForeground = false;
         base.OnPause();
+        KeywordFlipService.RefreshAfterSettingsChange();
     }
 
     protected override void OnDestroy()
