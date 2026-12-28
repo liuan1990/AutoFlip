@@ -18,7 +18,7 @@ v1.0.3 主界面，包含关键词、翻页方向、自定义识别区域、计�
 | --- | --- |
 | 应用名称 | 翻页识别（AutoFlip） |
 | 包名 | `cn.codex.autoflip` |
-| 当前版本 | `1.0.8`，Android 版本代码 `9` |
+| 当前版本 | `1.0.10`，Android 版本代码 `11` |
 | 系统要求 | Android 11（API 30）及以上，目标 API 36 |
 | 版本查看 | 滚动到应用首页底部 |
 | 项目许可证 | MIT License |
@@ -66,7 +66,7 @@ Android 系统可能会对无障碍服务、通知、后台运行和屏幕截图
 
 ```powershell
 adb devices -l
-adb install -r .\output\AutoFlip-v1.0.8.apk
+adb install -r .\output\AutoFlip-v1.0.10.apk
 adb logcat -v threadtime -s KeywordFlipService AndroidRuntime ActivityManager
 adb shell dumpsys accessibility
 adb shell dumpsys meminfo cn.codex.autoflip
@@ -82,7 +82,7 @@ adb shell dumpsys meminfo cn.codex.autoflip
 dotnet workload install maui-android
 dotnet build .\AutoFlip\AutoFlip.csproj -c Release -f net10.0-android -r android-arm64 -p:AndroidPackageFormats=apk -p:RunAOTCompilation=false
 New-Item -ItemType Directory -Force .\output
-Copy-Item .\AutoFlip\bin\Release\net10.0-android\android-arm64\cn.codex.autoflip-Signed.apk .\output\AutoFlip-v1.0.8.apk
+Copy-Item .\AutoFlip\bin\Release\net10.0-android\android-arm64\cn.codex.autoflip-Signed.apk .\output\AutoFlip-v1.0.10.apk
 ```
 
 上述命令生成 ARM64 测试 APK，默认使用本机 Android 调试证书。覆盖升级要求新旧安装包使用同一签名证书。仓库不包含签名密钥，发布时请使用自己的发布密钥并妥善保管。Windows 上若 AAPT 无法读取含中文的构建路径，可通过 ASCII 盘符映射构建目录。

@@ -54,6 +54,7 @@ public sealed class KeywordFlipService : AccessibilityService
     private const long GestureTimeoutMs = 3000;
     private const long FailedGestureRetryMs = 1000;
     private const long MinimumCaptureIntervalMs = 500;
+    private const int MinimumOcrHeightPx = 512;
     private const long OverlayRetryDelayMs = 3000;
     private const long ForegroundRetryDelayMs = 30000;
     private const long RegionSelectionTimeoutMs = 15000;
@@ -161,6 +162,9 @@ public sealed class KeywordFlipService : AccessibilityService
             return;
 
         InvalidateWindow();
+        _activeGestureId = 0;
+        _gestureInProgress = false;
+        _nextSwipeAllowedAt = SystemClock.ElapsedRealtime() + FailedGestureRetryMs;
         Log.Info("KeywordFlipService", "System interrupted accessibility feedback; recognition remains armed");
         RefreshAfterSettingsChange();
     }
@@ -241,7 +245,10 @@ public sealed class KeywordFlipService : AccessibilityService
         finally
         {
             if (ReferenceEquals(_connectedService, this))
+            {
+                _handler.RemoveCallbacks(_poll);
                 _handler.PostDelayed(_poll, pollDelay);
+            }
         }
     }
 
@@ -543,7 +550,8 @@ public sealed class KeywordFlipService : AccessibilityService
             return;
         Interlocked.Exchange(ref _captureStartedAt, SystemClock.ElapsedRealtime());
         var capture = new RecognitionCapture(captureId, target,
-            Preferences.Get(RegionKey, "Middle"), GetCustomRegionTop(), GetOverlayBounds());
+            Preferences.Get(RegionKey, "Middle"), GetCustomRegionTop(), GetOverlayBounds(),
+            Interlocked.Read(ref _captureStartedAt));
         try
         {
             RequestScreenshot(target, new ScreenCaptureCallback(this, capture));
@@ -800,6 +808,20 @@ public sealed class KeywordFlipService : AccessibilityService
                 var (top, height) = RecognitionRegion.GetCrop(windowHeight, capture.Region, capture.CustomTop);
                 var mask = OperatingSystem.IsAndroidVersionAtLeast(34) ? null : capture.OverlayBounds;
                 crop = CopyCrop(source, offsetX, offsetY + top, width, height, mask);
+                if (crop.Height < MinimumOcrHeightPx)
+                {
+                    var scale = Math.Min(4f, MinimumOcrHeightPx / (float)crop.Height);
+                    var scaled = Bitmap.CreateScaledBitmap(
+                        crop,
+                        Math.Max(1, (int)Math.Round(crop.Width * scale)),
+                        Math.Max(1, (int)Math.Round(crop.Height * scale)),
+                        true);
+                    if (scaled is not null)
+                    {
+                        ReleaseBitmap(crop);
+                        crop = scaled;
+                    }
+                }
                 var image = crop;
                 if (_handler.Post(() => StartOcr(capture, image)))
                     crop = null;
@@ -862,7 +884,7 @@ public sealed class KeywordFlipService : AccessibilityService
         var submitted = false;
         try
         {
-            if (!IsCurrentCapture(capture.Id) || !IsRecognitionCurrent(capture) || _ocrCaptureId != 0)
+            if (!IsCurrentCapture(capture.Id) || !IsRecognitionWindowCurrent(capture) || _ocrCaptureId != 0)
                 return;
 
             if (_recognizer is null)
@@ -898,7 +920,7 @@ public sealed class KeywordFlipService : AccessibilityService
     {
         try
         {
-            if (!IsCurrentCapture(capture.Id) || !IsRecognitionCurrent(capture))
+            if (!IsCurrentCapture(capture.Id) || !IsRecognitionWindowCurrent(capture))
             {
                 return;
             }
@@ -913,10 +935,11 @@ public sealed class KeywordFlipService : AccessibilityService
                 throw new InvalidOperationException("OCR returned no text result.");
 
             var text = NormalizeForMatch(recognized.GetText() ?? string.Empty);
-            var keywords = GetKeywords();
+            var keywords = GetNormalizedKeywords();
             var match = FindKeyword(text, keywords);
+            var elapsedMs = SystemClock.ElapsedRealtime() - capture.StartedAt;
             Log.Debug("KeywordFlipService",
-                $"Frame {capture.Id}: window={capture.Target.Id}, region={capture.Region}, {bitmap.Width}x{bitmap.Height}, source=original OCR, chars={text.Length}, match={match is not null}");
+                $"Frame {capture.Id}: window={capture.Target.Id}, region={capture.Region}, {bitmap.Width}x{bitmap.Height}, source=original OCR, chars={text.Length}, match={match is not null}, elapsed={elapsedMs}ms");
 
             if (match is null)
             {
@@ -948,6 +971,7 @@ public sealed class KeywordFlipService : AccessibilityService
                 _ocrCaptureId = 0;
             ReleaseBitmap(bitmap);
             CompleteCapture(capture.Id);
+            RefreshAfterSettingsChange();
         }
     }
 
@@ -970,6 +994,25 @@ public sealed class KeywordFlipService : AccessibilityService
         return false;
     }
 
+    private bool IsRecognitionWindowCurrent(RecognitionCapture capture)
+    {
+        if (!ReferenceEquals(_connectedService, this) || !IsRunning() || !Preferences.Get(OverlayVisibleKey, true) ||
+            _regionSelectionUntil != 0 ||
+            Preferences.Get(RegionKey, "Middle") != capture.Region ||
+            (capture.Region == "Custom" && GetCustomRegionTop() != capture.CustomTop))
+            return false;
+
+        if (_foregroundWindow != capture.Target || MainActivity.IsForeground)
+            return false;
+
+        // A full window enumeration is only needed before the actual swipe. For OCR we
+        // only need to know that the captured window is still the active window.
+        using var root = RootInActiveWindow;
+        return root is not null &&
+               root.WindowId == capture.Target.Id &&
+               root.PackageName == capture.Target.Package;
+    }
+
     private string? FindVisibleWindowKeyword(RecognitionCapture capture, string[] keywords)
     {
         using var root = RootInActiveWindow;
@@ -980,6 +1023,7 @@ public sealed class KeywordFlipService : AccessibilityService
         var (top, height) = RecognitionRegion.GetCrop(target.Height, capture.Region, capture.CustomTop);
         top += target.Top;
         using var bounds = new Android.Graphics.Rect();
+        var cropMargin = (int)Math.Ceiling(16 * (Resources?.DisplayMetrics?.Density ?? 1f));
         var nodesRemaining = 120;
         return FindInNode(root);
 
@@ -990,9 +1034,12 @@ public sealed class KeywordFlipService : AccessibilityService
                 return null;
 
             node.GetBoundsInScreen(bounds);
-            // A node can represent an entire container; only use labels contained in the crop.
-            if (bounds.Top >= top && bounds.Bottom <= top + height &&
-                bounds.Width() > 0 && bounds.Height() > 0 && bounds.Left >= target.Left && bounds.Right <= target.Right &&
+            // Text labels can extend slightly beyond a crop edge; tolerate a small inset
+            // while excluding large containers that include text from unrelated regions.
+            if (bounds.Top >= top - cropMargin && bounds.Bottom <= top + height + cropMargin &&
+                bounds.Width() > 0 && bounds.Height() > 0 &&
+                bounds.Left >= target.Left - cropMargin && bounds.Right <= target.Right + cropMargin &&
+                bounds.Height() <= height + cropMargin * 2 && bounds.Width() <= target.Width + cropMargin * 2 &&
                 node.PackageName == target.Package)
             {
                 var match = FindKeyword(NormalizeForMatch(node.Text ?? string.Empty), keywords)
@@ -1028,6 +1075,7 @@ public sealed class KeywordFlipService : AccessibilityService
                 return;
             Log.Warn("KeywordFlipService", $"Frame {captureId}: {title}: {message ?? "unknown error"}");
             ProcessingLog.Add(title, $"{reason}，下一轮继续识别");
+            RefreshAfterSettingsChange();
         }
     }
 
@@ -1049,7 +1097,7 @@ public sealed class KeywordFlipService : AccessibilityService
 
     private void TrySwipeForPersistentKeyword(long now, RecognitionCapture capture, string matchDetail)
     {
-        if (!IsCurrentCapture(capture.Id) || !IsRecognitionCurrent(capture))
+        if (!IsCurrentCapture(capture.Id))
             return;
 
         if (_gestureInProgress)
@@ -1179,9 +1227,8 @@ public sealed class KeywordFlipService : AccessibilityService
     {
         foreach (var keyword in keywords)
         {
-            var normalizedKeyword = NormalizeForMatch(keyword);
-            if (normalizedKeyword.Length > 0 &&
-                normalizedText.Contains(normalizedKeyword, StringComparison.OrdinalIgnoreCase))
+            if (keyword.Length > 0 &&
+                normalizedText.Contains(keyword, StringComparison.OrdinalIgnoreCase))
                 return keyword;
         }
 
@@ -1414,6 +1461,12 @@ public sealed class KeywordFlipService : AccessibilityService
             .Where(value => value.Length > 0)
             .ToArray();
 
+    private static string[] GetNormalizedKeywords() =>
+        GetKeywords()
+            .Select(NormalizeForMatch)
+            .Where(keyword => keyword.Length > 0)
+            .ToArray();
+
     private sealed class RegionSelectorCaptureCallback(KeywordFlipService owner, long captureId, ForegroundWindow target)
         : Java.Lang.Object, AccessibilityService.ITakeScreenshotCallback
     {
@@ -1435,7 +1488,7 @@ public sealed class KeywordFlipService : AccessibilityService
     }
 
     private sealed record RecognitionCapture(long Id, ForegroundWindow Target, string Region, int CustomTop,
-        (int Left, int Top, int Right, int Bottom)? OverlayBounds);
+        (int Left, int Top, int Right, int Bottom)? OverlayBounds, long StartedAt);
 
     private sealed class ScreenCaptureCallback(KeywordFlipService owner, RecognitionCapture capture)
         : Java.Lang.Object, AccessibilityService.ITakeScreenshotCallback
