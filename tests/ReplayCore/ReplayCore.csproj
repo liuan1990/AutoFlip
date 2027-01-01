@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../AutoFlip/CaptureGate.cs" Link="CaptureGate.cs" />
+    <Compile Include="../../AutoFlip/AdaptiveRecognition.cs" Link="AdaptiveRecognition.cs" />
+    <Compile Include="../../AutoFlip/AdaptiveProfileStore.cs" Link="AdaptiveProfileStore.cs" />
+    <Compile Include="../../AutoFlip/SwipeEpisode.cs" Link="SwipeEpisode.cs" />
+    <Compile Include="../../AutoFlip/SwipeTotals.cs" Link="SwipeTotals.cs" />
+    <Compile Include="../../AutoFlip/WindowObstruction.cs" Link="WindowObstruction.cs" />
+    <Compile Include="../../AutoFlip/PlaybackIcons.cs" Link="PlaybackIcons.cs" />
+  </ItemGroup>
+</Project>

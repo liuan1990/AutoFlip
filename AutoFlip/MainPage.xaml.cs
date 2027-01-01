@@ -17,27 +17,27 @@ public partial class MainPage : ContentPage
     private const string IntervalKey = "autoflip.intervalHalfSeconds";
     private const string SwipeCooldownKey = "autoflip.swipeCooldownHalfSeconds";
     private const string OverlayVisibleKey = "autoflip.overlayVisible";
-    private const string SwipeCountKey = "autoflip.swipeCount";
-    private const string SessionSwipeBaselineKey = "autoflip.sessionSwipeBaseline";
-    private const string DefaultKeyword = "上滑继续观看";
+    private const string DebugProfileKey = "autoflip.debugProfile";
     private string _direction = "Up";
-    private string _region = "Middle";
+    private string _region = RecognitionDefaults.Region;
     private IDispatcherTimer? _refreshTimer;
     private long _logRevision = -1;
     private bool _logExpanded;
+    private SwipeTotals? _displayedTotals;
     private (bool Enabled, bool Connected)? _accessibilityStatus;
 
     public MainPage()
     {
         InitializeComponent();
         AppVersionLabel.Text = $"版本 {AppInfo.Current.VersionString}";
-        var savedKeywords = Preferences.Get(KeywordsKey, "");
-        KeywordEntry.Text = string.IsNullOrWhiteSpace(savedKeywords) ? DefaultKeyword : savedKeywords;
+        var savedKeywords = RecognitionDefaults.MigrateKeywords(Preferences.Get(KeywordsKey, ""));
+        KeywordEntry.Text = savedKeywords;
         _direction = Preferences.Get(DirectionKey, "Up");
-        _region = Preferences.Get(RegionKey, "Middle");
-        IntervalSlider.Value = Preferences.Get(IntervalKey, 3) / 2d;
+        _region = Preferences.Get(RegionKey, RecognitionDefaults.Region);
+        IntervalSlider.Value = Preferences.Get(IntervalKey, RecognitionDefaults.Interval) / 2d;
         SwipeCooldownSlider.Value = Preferences.Get(SwipeCooldownKey, 4) / 2d;
         OverlaySwitch.IsToggled = Preferences.Get(OverlayVisibleKey, true);
+        DebugSwitch.IsToggled = Preferences.Get(DebugProfileKey, true);
         UpdateIntervalLabel(IntervalSlider.Value);
         UpdateSwipeCooldownLabel(SwipeCooldownSlider.Value);
         UpdateDirectionButtons();
@@ -106,6 +106,14 @@ public partial class MainPage : ContentPage
     private void OnOverlayToggled(object? sender, ToggledEventArgs e)
     {
         Preferences.Set(OverlayVisibleKey, e.Value);
+#if ANDROID
+        KeywordFlipService.RefreshAfterSettingsChange();
+#endif
+    }
+
+    private void OnDebugToggled(object? sender, ToggledEventArgs e)
+    {
+        Preferences.Set(DebugProfileKey, e.Value);
 #if ANDROID
         KeywordFlipService.RefreshAfterSettingsChange();
 #endif
@@ -201,13 +209,13 @@ public partial class MainPage : ContentPage
     private void OnRefreshTick(object? sender, EventArgs e)
     {
 #if ANDROID
-        if (MainActivity.IsForeground)
-            RefreshServiceStatus();
+        if (!MainActivity.IsForeground) return;
+        RefreshServiceStatus();
 #endif
         UpdateRunButton();
         UpdateProcessingLog();
         UpdateSwipeCount();
-        var region = Preferences.Get(RegionKey, "Middle");
+        var region = Preferences.Get(RegionKey, RecognitionDefaults.Region);
         if (_region != region)
         {
             _region = region;
@@ -237,22 +245,27 @@ public partial class MainPage : ContentPage
 
     private async void OnResetSwipeCountClicked(object? sender, EventArgs e)
     {
-        if (!await DisplayAlertAsync("清零自动上滑次数", "要将累计次数清零吗？", "清零", "取消"))
+        if (!await DisplayAlertAsync("清零历史累计", "所有模式的历史次数都会清零，已学习的模板会保留。", "清零", "取消"))
             return;
 
-        var count = Preferences.Get(SwipeCountKey, 0);
-        var baseline = Preferences.Get(SessionSwipeBaselineKey, 0);
-        // Shift the session's baseline by the same amount as the cumulative count.
-        Preferences.Set(SessionSwipeBaselineKey, baseline - count);
-        Preferences.Set(SwipeCountKey, 0);
+        SwipeHistory.Clear();
         UpdateSwipeCount();
     }
 
     private void UpdateSwipeCount()
     {
-        var count = Preferences.Get(SwipeCountKey, 0);
-        SwipeCountLabel.Text = count.ToString();
-        ResetSwipeCountButton.IsEnabled = count > 0;
+        var totals = SwipeHistory.Read();
+        if (_displayedTotals == totals)
+            return;
+        _displayedTotals = totals;
+        SwipeCountLabel.Text = totals.Total.ToString("N0");
+        SmartOcrCountLabel.Text = totals.SmartOcr.ToString("N0");
+        SmartTemplateCountLabel.Text = totals.SmartTemplate.ToString("N0");
+        ManualOcrCountLabel.Text = totals.ManualOcr.ToString("N0");
+        AccessibilityCountLabel.Text = totals.Accessibility.ToString("N0");
+        LegacyCountLabel.Text = totals.Legacy.ToString("N0");
+        LegacyCountRow.IsVisible = totals.Legacy > 0;
+        ResetSwipeCountButton.IsEnabled = totals.Total > 0;
     }
 
     private async void OnServiceClicked(object? sender, EventArgs e)
@@ -331,6 +344,7 @@ public partial class MainPage : ContentPage
 
     private void UpdateRegionButtons()
     {
+        SetButtonSelection(AutoRegionButton, _region == RecognitionDefaults.Region);
         SetButtonSelection(TopRegionButton, _region == "Top");
         SetButtonSelection(MiddleRegionButton, _region == "Middle");
         SetButtonSelection(BottomRegionButton, _region == "Bottom");
@@ -353,7 +367,8 @@ public partial class MainPage : ContentPage
 #endif
         RunButton.Text = running ? "暂停识别" : "开始识别";
         RunButton.BackgroundColor = running ? Color.FromArgb("#B54D3D") : Color.FromArgb("#16866A");
-        StatusBadge.Text = running ? "已开启" : "未启动";
+        StatusBadge.Text = !running ? "未启动" : _accessibilityStatus is not (true, true) ? "未连接" :
+            !OverlaySwitch.IsToggled ? "待机" : "已开启";
         StatusBadge.TextColor = running ? Color.FromArgb("#176B56") : Color.FromArgb("#65736E");
         StatusBadge.BackgroundColor = running ? Color.FromArgb("#D9EEE6") : Color.FromArgb("#E4EAE7");
     }

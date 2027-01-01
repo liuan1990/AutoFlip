@@ -8,7 +8,7 @@ internal static class RecognitionRegion
         return region switch
         {
             "Top" => (0, third),
-            "Bottom" => (screenHeight - third, third),
+            "Bottom" or "Auto" => (screenHeight - third, third),
             "Custom" => GetBottomBand(screenHeight, customTop),
             _ => ((screenHeight - third) / 2, third)
         };
