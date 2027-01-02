@@ -1,6 +1,6 @@
 namespace AutoFlip;
 
-internal enum ObservedPage { Unknown, Playback, Ad, Blocked }
+internal enum ObservedPage { Unknown, Playback, Ad, Clear }
 internal enum SwipePhase { Monitoring, Candidate, Ready, Swiping, Verifying, Retry, Suspended }
 internal enum SwipeDecision { None, Swipe, Verified, Exhausted }
 
@@ -19,25 +19,40 @@ internal sealed class SwipeEpisode
     private long _lastPlaybackAt;
     private int _adFrames;
     private int _playbackFrames;
+    private int _clearFrames;
     private bool _gestureCompleted;
     private SwipeMethod? _initiatingMethod;
     public int Attempts { get; private set; }
     public SwipePhase Phase { get; private set; }
-    // A suspended episode still needs consecutive playback frames to re-arm.
+    public PixelBox PromptBox => _box;
+    // A suspended episode still checks whether the prompt has cleared.
     public bool NeedsFreshOcr => Phase is SwipePhase.Candidate or SwipePhase.Ready or
         SwipePhase.Verifying or SwipePhase.Retry or SwipePhase.Suspended;
     public AdSample? Sample { get; private set; }
     public SwipeMethod? VerifiedMethod { get; private set; }
-
-    // Only used after retries have stopped. A pair of control detections can
-    // re-arm monitoring, but cannot retroactively credit a swipe or train it.
-    public bool CanRearmFromIcons(long now) => Phase == SwipePhase.Suspended && now > _verifyUntil;
 
     public SwipeDecision Observe(PageObservation page, long now)
     {
         VerifiedMethod = null;
         if (Phase == SwipePhase.Swiping)
             return SwipeDecision.None;
+        if (page.Kind == ObservedPage.Clear && Attempts != 0)
+        {
+            _playbackFrames = 0;
+            _lastPlaybackAt = 0;
+            _adFrames = 0;
+            // The prompt may simply have been dismissed. Resume monitoring
+            // after sustained absence without counting or training this swipe.
+            if (++_clearFrames >= 3 && (now >= _tryAfter || Phase == SwipePhase.Suspended))
+                ResetEpisode();
+            else if (now > _verifyUntil && Phase != SwipePhase.Suspended)
+            {
+                Phase = SwipePhase.Suspended;
+                return SwipeDecision.Exhausted;
+            }
+            return SwipeDecision.None;
+        }
+        _clearFrames = 0;
         if (page.Kind == ObservedPage.Playback)
         {
             _adFrames = 0;
@@ -54,11 +69,7 @@ internal sealed class SwipeEpisode
             if (verified)
                 VerifiedMethod = _initiatingMethod;
             // Leave Sample available to the caller until the next episode starts.
-            Phase = SwipePhase.Monitoring;
-            Attempts = 0;
-            _gestureCompleted = false;
-            _initiatingMethod = null;
-            _line = "";
+            ResetEpisode();
             return verified ? SwipeDecision.Verified : SwipeDecision.None;
         }
 
@@ -93,10 +104,7 @@ internal sealed class SwipeEpisode
         {
             _adFrames = 0;
             if (Attempts == 0)
-            {
                 Sample = null;
-                _initiatingMethod = page.Method;
-            }
         }
         _lastAdAt = now;
         _line = page.Line;
@@ -116,6 +124,8 @@ internal sealed class SwipeEpisode
             Phase = Attempts == 0 ? SwipePhase.Candidate : SwipePhase.Retry;
             return SwipeDecision.None;
         }
+        if (Attempts == 0)
+            _initiatingMethod = page.Method;
         Phase = SwipePhase.Ready;
         return SwipeDecision.Swipe;
     }
@@ -123,6 +133,7 @@ internal sealed class SwipeEpisode
     public void BeginSwipe()
     {
         Attempts++;
+        _clearFrames = 0;
         Phase = SwipePhase.Swiping;
         _adFrames = 0;
         _playbackFrames = 0;
@@ -139,9 +150,19 @@ internal sealed class SwipeEpisode
         Phase = completed ? SwipePhase.Verifying : SwipePhase.Retry;
     }
 
+    private void ResetEpisode()
+    {
+        Phase = SwipePhase.Monitoring;
+        Attempts = _clearFrames = _playbackFrames = 0;
+        _gestureCompleted = false;
+        _initiatingMethod = null;
+        _line = "";
+    }
+
     // A failed capture interrupts consecutive evidence and can never prove playback.
     public void LoseFrame()
     {
+        _clearFrames = 0;
         _adFrames = 0;
         _playbackFrames = 0;
         _lastPlaybackAt = 0;

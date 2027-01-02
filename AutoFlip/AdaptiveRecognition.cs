@@ -8,7 +8,6 @@ internal static class RecognitionDefaults
 {
     public const string Keyword = "上滑继续";
     public const string Region = "Auto";
-    public const string Hongguo = "com.phoenix.read";
     public const int Interval = 1;
 
     public static string MigrateKeywords(string value) =>
@@ -18,14 +17,7 @@ internal static class RecognitionDefaults
         string.Concat(value.Normalize(NormalizationForm.FormKC).Where(c =>
             !char.IsWhiteSpace(c) && char.GetUnicodeCategory(c) != UnicodeCategory.Format));
 
-    public static string? MatchLine(string line, IReadOnlyList<string> keywords, bool hongguo)
-    {
-        if (hongguo)
-            line = string.Concat(line.SkipWhile(c => !char.IsLetterOrDigit(c)));
-        return keywords.FirstOrDefault(key => hongguo && key == Keyword
-            ? line.StartsWith(key, StringComparison.Ordinal)
-            : line.Contains(key, StringComparison.OrdinalIgnoreCase));
-    }
+
 }
 
 internal readonly record struct PixelBox(int X, int Y, int Width, int Height)
@@ -62,151 +54,67 @@ internal sealed class GrayBand(PixelBox bounds, int fullHeight, byte[] pixels)
     // A one-pixel change is enough to require fresh template scores.
     public bool SameSearchPixels(GrayBand previous, PixelBox template)
     {
-        if (bounds != previous.Bounds || !template.Fits(bounds)) return false;
-        var area = template.Grow(SearchX, SearchY, bounds);
-        for (int y = area.Y; y < area.Bottom; y++)
+        return template.Fits(bounds) && SamePixels(previous, template.Grow(SearchX, SearchY, bounds));
+    }
+
+    public bool SamePixels(GrayBand previous, PixelBox area)
+    {
+        if (!area.Fits(bounds) || !area.Fits(previous.Bounds)) return false;
+        for (var y = area.Y; y < area.Bottom; y++)
             if (!Row(area, y).SequenceEqual(previous.Row(area, y))) return false;
         return true;
     }
 
-    // Compare against the actual OCR miss, never against a rolling reference:
-    // a slowly fading-in prompt must eventually break the match.
-    public bool SameInk(GrayBand previous, PixelBox row)
-    {
-        if (previous.Bounds != bounds || !row.Fits(bounds)) return false;
-        var remaining = Math.Max(3, row.Width * row.Height / 250);
-        for (int y = row.Y; y < row.Bottom; y++)
-        for (int x = row.X; x < row.Right; x++)
-            if (Math.Abs(At(x, y) - previous.At(x, y)) >= 12 && --remaining < 0)
-                return false;
-        return true;
-    }
-
-    // Count the step into a dark, flat band in separate columns. A text line
-    // or the progress bar on the playback page cannot train the model.
+    // A horizontal step is optional. Look near an OCR-confirmed row for
+    // coherent contrast across the window, regardless of color or height.
     public int? BoundaryBefore(PixelBox prompt)
     {
+        if (bounds.X != 0 || bounds.Width != GridWidth) return null;
         var best = 0;
-        int? boundary = null;
-        var previousCandidate = -2;
-        var candidateStart = 0;
-        if (bounds.Width != GridWidth)
-            return null;
-        for (var y = Math.Max(bounds.Y + 5, fullHeight * 83 / 100);
-             y <= Math.Min(bounds.Bottom - 4, Math.Min(prompt.Y - 5, fullHeight * 96 / 100)); y++)
+        int? row = null;
+        for (var y = Math.Max(bounds.Y + 4, prompt.Y - fullHeight / 8);
+             y <= Math.Min(bounds.Bottom - 4, prompt.Y - 4); y++)
         {
-            var support = 0;
-            var darkness = 0;
+            int brighter = 0, darker = 0;
             for (var i = 1; i <= 24; i++)
             {
-                var x = bounds.Width * i / 25;
-                var below = Math.Max(At(x, y + 1), At(x, y + 3));
-                if (below <= 14)
-                    darkness++;
-                if (below <= 14 && Math.Max(At(x, y - 2), At(x, y - 4)) - below >= 14)
-                    support++;
+                var x = GridWidth * i / 25;
+                var before = At(x, y - 2);
+                var after = At(x, y + 2);
+                if (Math.Abs(after - At(x, y + 4)) > 12) continue;
+                if (after - before >= 20) brighter++;
+                if (before - after >= 20) darker++;
             }
-            if (darkness < 22 || support < 13)
-                continue;
-            if (previousCandidate != y - 1)
-                candidateStart = y;
-            previousCandidate = y;
-            if (support > best)
+            var support = Math.Max(brighter, darker);
+            if (support >= 16 && support >= best)
             {
+                row = y;
                 best = support;
-                boundary = candidateStart;
             }
         }
-        return boundary is { } row ? (row * 1000 + fullHeight / 2) / fullHeight : null;
+        return row is { } chosen ? (chosen * 1000 + fullHeight / 2) / fullHeight : null;
     }
 
-    public int Brightness(PixelBox box)
+    public bool HasQuietMargins(PixelBox box)
     {
-        if (!box.Fits(Bounds))
-            return 0;
-        Span<int> hist = stackalloc int[256];
-        for (var y = box.Y; y < box.Bottom; y++)
-            for (var x = box.X; x < box.Right; x++)
-                hist[At(x, y)]++;
-        return Percentile(hist, box.Width * box.Height, 92);
-    }
-
-    public bool OnDarkStrip(PixelBox box)
-    {
-        if (box.X - 24 < bounds.X || box.Right + 24 >= bounds.Right || !box.Fits(bounds))
-            return false;
-        // The arrow may sit immediately outside the text box on either side.
-        return DarkMargin(box.X, -1) && DarkMargin(box.Right, 1);
-
-        bool DarkMargin(int edge, int direction)
+        if (!box.Fits(bounds) || box.X - 10 < bounds.X || box.Right + 10 > bounds.Right ||
+            box.Y - 3 < bounds.Y || box.Bottom + 3 >= bounds.Bottom) return false;
+        var level = At(box.X - 6, box.CenterY);
+        for (var i = 0; i <= 6; i++)
         {
-            for (var start = 12; start <= 30; start += 18)
-            {
-                var outer = edge + direction * (start + 12);
-                if (outer < bounds.X || outer >= bounds.Right) break;
-                var dark = 0;
-                for (var i = 1; i <= 3; i++)
-                for (var d = start; d <= start + 12; d += 6)
-                    if (At(edge + direction * d, box.Y + i * box.Height / 4) <= 35) dark++;
-                if (dark >= 7) return true;
-            }
-            return false;
+            var x = box.X - 6 + i * (box.Width + 11) / 6;
+            if (!Quiet(x, box.Y - 3) || !Quiet(x, box.Bottom + 3)) return false;
         }
-    }
+        return Quiet(box.Right + 5, box.CenterY) && Quiet(box.X - 6, box.Y) &&
+               Quiet(box.Right + 5, box.Bottom - 1);
 
-    // A compact run of ink between two dark margins is a crop hint, never
-    // permission to swipe. Look outside the learned box on every frame.
-    public PixelBox? LocatePrompt()
-    {
-        if (bounds.Width != GridWidth)
-            return null;
-        int bottom = 0, top = 0, left = GridWidth, right = 0, rows = 0;
-        var start = Math.Max(bounds.Y, fullHeight * 87 / 100);
-        for (var y = bounds.Bottom - 1; y >= start - 1; y--)
-        {
-            int ink = 0, first = GridWidth, last = 0;
-            if (y >= start)
-            {
-                var lit = 0;
-                for (var x = 40; x < 110 && lit < 3; x += 5)
-                {
-                    if (At(x, y) > 18) lit++;
-                    if (At(GridWidth - x - 1, y) > 18) lit++;
-                }
-                if (lit < 3)
-                {
-                    for (var x = 110; x < GridWidth - 110; x++)
-                    {
-                        if (At(x, y) < 26) continue;
-                        if (ink++ == 0) first = x;
-                        last = x;
-                    }
-                }
-            }
-            if (ink >= 9)
-            {
-                if (rows++ == 0) bottom = y;
-                top = y;
-                left = Math.Min(left, first);
-                right = Math.Max(right, last);
-            }
-            else if (rows > 0 && (top - y >= 2 || y < start))
-            {
-                var box = new PixelBox(left, top, right - left + 1, bottom - top + 1);
-                if (rows >= 6 && box.Height <= 38 && box.Width is >= 52 and <= 248 &&
-                    Math.Abs(box.CenterX - GridWidth / 2) <= 40)
-                    return box;
-                rows = right = 0;
-                left = GridWidth;
-            }
-        }
-        return null;
+        bool Quiet(int x, int y) => Math.Abs(At(x, y) - level) <= 20;
     }
 
     public const int ShapeWidth = 64;
     public const int ShapeHeight = 12;
     public const int ShapeSize = ShapeWidth * ShapeHeight;
-    private const int SearchX = 4, SearchY = 3;
+    public const int SearchX = 4, SearchY = 3;
 
     public byte[]? Shape(PixelBox box)
     {
@@ -235,11 +143,17 @@ internal sealed class GrayBand(PixelBox bounds, int fullHeight, byte[] pixels)
         var high = Percentile(hist, ShapeSize, 92);
         if (high - low < 22)
             return false;
-        var floor = low + (high - low) / 6;
-        var range = high - floor;
+        // Use the edges of the OCR box to infer the background polarity.
+        // This keeps both light-on-dark and dark-on-light prompt styles.
+        var edge = (shape[0] + shape[ShapeWidth - 1] + shape[^ShapeWidth] + shape[^1]) / 4;
+        var darkInk = edge > (low + high) / 2;
+        var floor = darkInk ? 255 - high : low;
+        var ceiling = darkInk ? 255 - low : high;
+        floor += (ceiling - floor) / 6;
+        var range = ceiling - floor;
         for (var i = 0; i < shape.Length; i++)
         {
-            var v = Math.Clamp((shape[i] - floor) * 255 / range, 0, 255);
+            var v = Math.Clamp(((darkInk ? 255 - shape[i] : shape[i]) - floor) * 255 / range, 0, 255);
             shape[i] = (byte)v;
             norm += v * v;
         }
@@ -255,7 +169,7 @@ internal sealed class GrayBand(PixelBox bounds, int fullHeight, byte[] pixels)
         return 255;
     }
 
-    public VisualMatch? Match(IReadOnlyList<LearnedShape> templates, bool hongguo)
+    public VisualMatch? Match(IReadOnlyList<LearnedShape> templates)
     {
         VisualMatch? best = null;
         if (templates.Count == 0)
@@ -282,13 +196,13 @@ internal sealed class GrayBand(PixelBox bounds, int fullHeight, byte[] pixels)
                 if (!ReadShape(test, sample, out var testNorm))
                     continue;
                 var score = Similarity(shape.Pixels, norm, sample, testNorm);
-                if (score >= HongguoPage.TemplateThreshold)
-                    return new(shape.Line, test, score, hongguo && Brightness(test) < 76);
+                if (score >= PromptPage.TemplateThreshold)
+                    return new(shape.Line, test, score);
                 if (score >= .88 && (best is null || score > best.Score))
-                    best = new(shape.Line, test, score, false);
+                    best = new(shape.Line, test, score);
             }
         }
-        return best is null ? null : best with { Blocked = hongguo && Brightness(best.Box) < 76 };
+        return best;
     }
 
     public static double Similarity(byte[] a, byte[] b) => Similarity(a, Norm(a), b, Norm(b));
@@ -309,13 +223,10 @@ internal sealed class GrayBand(PixelBox bounds, int fullHeight, byte[] pixels)
     }
 }
 
-internal sealed record VisualMatch(string Line, PixelBox Box, double Score, bool Blocked);
+internal sealed record VisualMatch(string Line, PixelBox Box, double Score);
 internal sealed record LearnedShape(string Line, PixelBox Box, byte[] Pixels, int Confirmed, int? Boundary);
 internal sealed record AdSample(string Line, PixelBox Box, byte[]? Pixels, int? Boundary);
 internal sealed record DetectedLine(string Text, PixelBox Box);
-
-internal readonly record struct OcrChoice(PixelBox? Area, bool CheckPlaybackIcons = false,
-    PixelBox? Hint = null, bool Unchanged = false);
 
 internal static class OcrInput
 {
@@ -333,216 +244,129 @@ internal static class OcrInput
     }
 }
 
-// Only a previous full OCR observation of playback may create this reference.
-// It saves routine OCR when one of the right-hand controls is obscured.
-internal sealed record PlaybackReference(GrayBand Band, LearnedShape[]? MissedTemplates = null)
+// Both the full discovery pass and the regular wider pass have independent
+// deadlines. A confirmed miss may suppress only an identical local crop.
+internal sealed record OcrMiss(GrayBand Band, PixelBox Area, LearnedShape[] Templates)
 {
-    public bool CanReuseMiss(GrayBand current, LearnedShape[] templates)
+    public bool CanReuseTemplates(GrayBand current, LearnedShape[] active)
     {
-        if (templates.Length == 0 || !ReferenceEquals(templates, MissedTemplates)) return false;
-        foreach (var template in templates)
-            if (!current.SameSearchPixels(Band, template.Box)) return false;
+        if (!ReferenceEquals(active, Templates) || active.Length == 0) return false;
+        foreach (var shape in active)
+            if (!current.SameSearchPixels(Band, shape.Box)) return false;
         return true;
     }
 
-    public bool StillPlaying(GrayBand current)
-    {
-        var bounds = current.Bounds;
-        var y = Math.Max(bounds.Y, current.FullHeight * 94 / 100);
-        return current.SameInk(Band, new(0, y, bounds.Width, bounds.Bottom - y));
-    }
+    public bool CanReuseOcr(GrayBand current, PixelBox area) =>
+        area.Fits(Area) && current.SamePixels(Band, area);
 }
 
-internal sealed record MissedRow(GrayBand Band, PixelBox Hint, bool WideChecked)
-{
-    public bool Matches(GrayBand band, PixelBox hint) =>
-        hint == Hint && band.SameInk(Band, hint.Grow(5, 3, band.Bounds));
-
-    public static MissedRow? AfterOcr(MissedRow? prior, GrayBand band, PixelBox? hint,
-        bool wide, ObservedPage result)
-    {
-        if (hint is not { } row || result != ObservedPage.Unknown)
-            return null;
-        if (!wide) return new(band, row, false);
-        return prior is not null && prior.Matches(band, row) ? prior with { WideChecked = true } : null;
-    }
-}
-
-internal readonly record struct ScanPolicy(bool RequireWide, bool WideDue, bool OcrDue, MissedRow? Miss = null,
-    PlaybackReference? Playback = null)
-{
-    public OcrChoice Choose(GrayBand band, PixelBox focus, VisualMatch? visual)
-    {
-        if (visual is { Score: >= HongguoPage.TemplateThreshold })
-            return default;
-        var candidate = band.LocatePrompt();
-        if (RequireWide)
-            return new(band.Bounds, Hint: candidate);
-        if (candidate is { } hint)
-        {
-            if (visual is null && Miss is { WideChecked: true } && Miss.Matches(band, hint))
-                return WideDue ? new(band.Bounds, Hint: hint) : new(null, Unchanged: true);
-            // Include the animated arrow even when it is absent from this frame.
-            var row = hint.Grow(24, 10, band.Bounds);
-            return new(focus != band.Bounds && hint.Fits(focus) ? focus.Union(row) : row, Hint: hint);
-        }
-        if (WideDue)
-            return new(band.Bounds);
-        if (visual is not null)
-            return new(visual.Box.Grow(24, 10, band.Bounds));
-        if (OcrDue && Playback?.StillPlaying(band) == true)
-            return new(null, Unchanged: true);
-        return OcrDue ? new(focus, CheckPlaybackIcons: true) : default;
-    }
-}
-
-internal static class HongguoPage
+internal static class PromptPage
 {
     public const double TemplateThreshold = .90;
-    private const string ShortDrama = "上滑继续看短剧";
 
-    private static string StripDecorations(string value)
+    private static string Label(string value)
     {
-        int start = 0, end = value.Length;
-        while (start < end && !char.IsLetterOrDigit(value[start])) start++;
-        while (end > start && !char.IsLetterOrDigit(value[end - 1])) end--;
-        return value[start..end];
+        int first = 0, last = value.Length;
+        while (first < last && !char.IsLetterOrDigit(value[first])) first++;
+        while (last > first && !char.IsLetterOrDigit(value[last - 1])) last--;
+        return value[first..last];
     }
 
-    private static string? PromptLabel(string value, IReadOnlyList<string> keywords, PixelBox box, GrayBand band,
-        out bool exact)
+    public static PageObservation Observe(IReadOnlyList<DetectedLine> lines, IReadOnlyList<string> keywords,
+        GrayBand band)
     {
-        var label = StripDecorations(value);
-        exact = RecognitionDefaults.MatchLine(label, keywords, hongguo: true) is not null;
-        if (!exact && keywords.Contains(RecognitionDefaults.Keyword) && label.Length is >= 5 and <= 13 &&
-            label[0] is '公' or '会' && label.AsSpan(1).StartsWith(RecognitionDefaults.Keyword) &&
-            band.OnDarkStrip(box))
-        {
-            label = label[1..];
-            exact = true;
-        }
-        if (keywords.Contains(RecognitionDefaults.Keyword) && label.Length is >= 6 and <= 10 &&
-            (exact || band.OnDarkStrip(box)))
-        {
-            // OCR can join the arrow to the line as one glyph (e.g. 公) and
-            // misread a glyph inside the stock prompt. Anchor both ends.
-            var start = label.IndexOf("上滑", StringComparison.Ordinal);
-            var end = label.LastIndexOf('剧');
-            if (start is 0 or 1 && end > start && end >= label.Length - 2)
-            {
-                var rest = label.AsSpan(start + 2, end - start - 1);
-                for (var prefixLength = 1; prefixLength <= 3 && rest.Length >= prefixLength; prefixLength++)
-                {
-                    var suffix = rest[prefixLength..];
-                    if (EditDistance(rest[..prefixLength], "继续") <= 1 &&
-                        (EditDistance(suffix, "看短剧") <= 1 || (!exact && suffix.SequenceEqual("春矩剧"))))
-                        return ShortDrama;
-                }
-            }
-        }
-        return exact ? label : null;
-    }
-
-    private static int EditDistance(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
-    {
-        Span<int> row = stackalloc int[b.Length + 1];
-        for (var j = 0; j < row.Length; j++) row[j] = j;
-        for (var i = 1; i <= a.Length; i++)
-        {
-            var corner = row[0];
-            row[0] = i;
-            for (var j = 1; j < row.Length; j++)
-            {
-                var previous = row[j];
-                row[j] = Math.Min(Math.Min(row[j - 1], previous) + 1, corner + (a[i - 1] == b[j - 1] ? 0 : 1));
-                corner = previous;
-            }
-        }
-        return row[^1];
-    }
-
-    public static PageObservation Observe(IEnumerable<DetectedLine> lines, IReadOnlyList<string> keywords,
-        GrayBand band, bool fullScan, VisualMatch? match, bool recoveryIcons = false)
-    {
-        PageObservation? ad = null;
-        var playback = false;
-        const int width = GrayBand.GridWidth;
+        PageObservation? best = null;
         foreach (var line in WithJoinedLines(lines))
         {
             var box = line.Box;
-            if (!box.Fits(band.Bounds))
+            if (!box.Fits(band.Bounds) || box.Height < 5 || box.Height > band.FullHeight / 8)
                 continue;
-            var value = RecognitionDefaults.Normalize(line.Text);
-            if (fullScan && box.Y >= band.FullHeight * 89 / 100 && box.X < width * 45 / 100 &&
-                box.Height <= band.FullHeight / 16 &&
-                (StripDecorations(value).StartsWith("选集", StringComparison.Ordinal) ||
-                 (value.Contains("已完结") && value.Contains('全') && value.EndsWith('集'))))
-                playback = true;
-            if (box.Y < band.FullHeight * 87 / 100 ||
-                value.Length > 48 || box.Height > band.FullHeight / 14 ||
-                Math.Abs(box.CenterX - width / 2) > width / 4 ||
-                (ad is not null && box.CenterY < ad.Box.CenterY) ||
-                PromptLabel(value, keywords, box, band, out var exact) is not { } label)
-                continue;
-
-            var brightness = band.Brightness(box);
-            var dim = brightness < 76;
-            var onStrip = Math.Abs(box.CenterX - width / 2) <= 40 &&
-                          box.Width is >= 48 and <= 250 && box.Height is >= 7 and <= 38 &&
-                          band.OnDarkStrip(box);
-            // A dim prompt is actionable only with readable text and the
-            // expected footer geometry. Never train from a darkened sample.
-            var blocked = dim && !(exact && onStrip && brightness >= 26);
-            var strong = onStrip && (exact || label == ShortDrama);
-            if (ad is { Immediate: true } && !strong)
-                continue;
-            ad = new(blocked ? ObservedPage.Blocked : ObservedPage.Ad, label, box,
-                dim ? null : new AdSample(label, box, band.Shape(box), band.BoundaryBefore(box)),
-                dim ? "OCR · 暗化" : "OCR", SwipeMethod.SmartOcr, strong && !blocked);
+            var label = Label(RecognitionDefaults.Normalize(line.Text));
+            if (label.Length == 0 || label.Length > 64) continue;
+            var exact = keywords.FirstOrDefault(k => label.Equals(k, StringComparison.OrdinalIgnoreCase));
+            var prefix = exact is null ? keywords.FirstOrDefault(k => label.Length > k.Length && label.Length <= k.Length + 6 &&
+                label.StartsWith(k, StringComparison.OrdinalIgnoreCase) &&
+                // Require a boundary for Latin phrases; CJK has no word spaces.
+                (k[^1] > 127 || label[k.Length] > 127 || !char.IsLetterOrDigit(label[k.Length]) ||
+                 line.Text.Contains(k + " ", StringComparison.OrdinalIgnoreCase))) : null;
+            var similar = exact is null && prefix is null
+                ? keywords.FirstOrDefault(k => SimilarPrefix(label, k)) : null;
+            var quiet = (prefix is not null || similar is not null) && band.HasQuietMargins(box);
+            var corrected = quiet ? similar : null;
+            var keyword = exact ?? prefix ?? corrected;
+            if (keyword is null) continue;
+            var pixels = band.Shape(box);
+            if (corrected is not null && pixels is null) continue;
+            var boundary = band.BoundaryBefore(box);
+            var strong = exact is not null || (prefix is not null && quiet && boundary is { } step &&
+                box.Y - step * band.FullHeight / 1000 <= box.Height * 4);
+            if (best is { Immediate: true } || best is not null && !strong) continue;
+            best = new(ObservedPage.Ad, keyword, box, new(keyword, box, pixels, boundary),
+                corrected is null ? "OCR" : "OCR · 近似提示", SwipeMethod.SmartOcr, strong);
+            if (exact is not null) return best;
         }
-        var visual = FromTemplate(match);
-        // Simultaneous ad and playback evidence is ambiguous, including when
-        // one of the signals was found by the visual matcher.
-        if (playback)
-            return ad is null && visual.Kind == ObservedPage.Unknown
-                ? new(ObservedPage.Playback, Source: "选集") : new(ObservedPage.Unknown);
-        if (visual.Kind == ObservedPage.Ad && ad is not null &&
-            Math.Abs(visual.Box.CenterX - ad.Box.CenterX) <= 16 &&
-            Math.Abs(visual.Box.CenterY - ad.Box.CenterY) <= 8)
-            return visual with { Sample = ad.Sample };
-        if (recoveryIcons && fullScan && ad is null && match is null)
-            return new(ObservedPage.Playback, Source: "播放控件恢复");
-        return ad ?? visual;
+        return best ?? new(ObservedPage.Unknown);
     }
 
-    // ML Kit sometimes separates the action and its suffix at a space.
-    // Only combine adjacent fragments on the same baseline, in reading order.
-    private static IEnumerable<DetectedLine> WithJoinedLines(IEnumerable<DetectedLine> lines)
+    // A decorative glyph can be merged into a line and OCR may misread a
+    // character. Be strict about the prefix and only allow weak evidence.
+    private static bool SimilarPrefix(string label, string keyword)
     {
-        var parts = new List<DetectedLine>();
-        foreach (var line in lines)
+        if (keyword.Length < 4 || keyword.All(c => c <= 127) ||
+            label.Length < keyword.Length || label.Length > keyword.Length + 7)
+            return false;
+        for (var start = 0; start <= 1; start++)
         {
-            yield return line;
-            if (line.Text.Length > 12 || line.Box.Width > 220)
-                continue;
-            foreach (var other in parts)
+            var text = label.AsSpan(start);
+            if (!text.StartsWith(keyword.AsSpan(0, 2), StringComparison.OrdinalIgnoreCase)) continue;
+            for (var length = keyword.Length; length <= Math.Min(text.Length, keyword.Length + 1); length++)
             {
-                var (a, b) = other.Box.X < line.Box.X ? (other, line) : (line, other);
-                if (Math.Abs(a.Box.CenterY - b.Box.CenterY) > Math.Min(a.Box.Height, b.Box.Height) / 3 ||
-                    b.Box.X - a.Box.Right is < -2 or > 12 ||
-                    !RecognitionDefaults.Normalize(a.Text).Contains("上滑"))
-                    continue;
-                yield return new(a.Text + b.Text, a.Box.Union(b.Box));
+                var a = text[..length];
+                var b = keyword.AsSpan();
+                if (a.Length > b.Length) { var swap = a; a = b; b = swap; }
+                var i = 0;
+                while (i < a.Length && char.ToUpperInvariant(a[i]) == char.ToUpperInvariant(b[i])) i++;
+                if (i == a.Length) return true;
+                if (a.Length == b.Length && keyword.Length < 5) continue;
+                if (a[(i + (a.Length == b.Length ? 1 : 0))..].Equals(b[(i + 1)..], StringComparison.OrdinalIgnoreCase))
+                    return true;
             }
-            if (parts.Count < 32) parts.Add(line);
         }
+        return false;
+    }
+
+    private static IEnumerable<DetectedLine> WithJoinedLines(IReadOnlyList<DetectedLine> lines)
+    {
+        foreach (var line in lines) yield return line;
+        // Some OCR blocks split a prompt at spaces. Check only adjacent boxes.
+        foreach (var a in lines.Take(48))
+            foreach (var b in lines.Take(48))
+            {
+                if (b.Box.X <= a.Box.X || a.Text.Length + b.Text.Length > 64 ||
+                    Math.Abs(a.Box.CenterY - b.Box.CenterY) > Math.Min(a.Box.Height, b.Box.Height) / 3 ||
+                    b.Box.X - a.Box.Right < -2 || b.Box.X - a.Box.Right > Math.Min(a.Box.Height, b.Box.Height))
+                    continue;
+                yield return new(a.Text + " " + b.Text, a.Box.Union(b.Box));
+            }
     }
 
     public static PageObservation FromTemplate(VisualMatch? match) =>
         match is { Score: >= TemplateThreshold } ? new(ObservedPage.Ad, match.Line, match.Box,
-            Source: match.Blocked ? $"模板 {match.Score:0.00} · 有浮层" : $"模板 {match.Score:0.00}",
-            Method: SwipeMethod.SmartTemplate, Immediate: true)
+            Source: $"模板 {match.Score:0.00}", Method: SwipeMethod.SmartTemplate, Immediate: true)
             : new(ObservedPage.Unknown);
+}
+
+internal static class AdaptiveLayout
+{
+    public static string Key(string package, int width, int height, IReadOnlyList<string> keywords) =>
+        $"{package}:{width}x{height}:{string.Join(',', keywords.Select(k => k.ToUpperInvariant()).Distinct().Order(StringComparer.Ordinal))}";
+
+    public static PixelBox Discovery(PixelBox window) => new(0, window.Height * 2 / 3,
+        window.Width, window.Height - window.Height * 2 / 3);
+
+    public static PixelBox ForFrame(PixelBox window, PixelBox discovery, PixelBox focus,
+        bool fullDue, bool discoveryDue, PixelBox? verification) =>
+        fullDue ? window : verification is { } check ? check.Union(focus) : discoveryDue ? discovery : focus;
 }
 
 internal sealed class LayoutProfile
@@ -577,47 +401,47 @@ internal sealed class LayoutProfile
             if (Boundaries.Count > 48)
                 Boundaries.RemoveAt(0);
         }
-        if (sample.Pixels is not { Length: GrayBand.ShapeSize } pixels)
-            return;
+        var pixels = sample.Pixels ?? [];
         var nearby = Shapes.FindIndex(s => s.Line == sample.Line &&
-            Math.Abs(s.Box.CenterX - sample.Box.CenterX) <= 8 &&
-            Math.Abs(s.Box.CenterY - sample.Box.CenterY) <= 5 &&
-            GrayBand.Similarity(s.Pixels, pixels) >= .79);
+            Math.Abs(s.Box.X - sample.Box.X) <= GrayBand.SearchX &&
+            Math.Abs(s.Box.Y - sample.Box.Y) <= GrayBand.SearchY &&
+            Math.Abs(s.Box.Width - sample.Box.Width) <= Math.Max(3, s.Box.Width / 16) &&
+            Math.Abs(s.Box.Height - sample.Box.Height) <= Math.Max(2, s.Box.Height / 12) &&
+            s.Pixels.Length == pixels.Length &&
+            (pixels.Length == 0 || GrayBand.Similarity(s.Pixels, pixels) >= PromptPage.TemplateThreshold));
         if (nearby >= 0)
         {
             var old = Shapes[nearby];
-            Shapes[nearby] = old with { Confirmed = old.Confirmed + 1 };
+            Shapes.RemoveAt(nearby);
+            Shapes.Add(old with { Confirmed = old.Confirmed + 1 });
             return;
         }
         if (Shapes.Count >= 20)
         {
             var weakest = Shapes.FindIndex(s => s.Confirmed < VotesPerShape);
-            if (weakest < 0)
-                return;
-            Shapes.RemoveAt(weakest);
+            Shapes.RemoveAt(Math.Max(weakest, 0));
         }
         Shapes.Add(new(sample.Line, sample.Box, pixels, 1, sample.Boundary));
     }
 
     public LearnedShape[] Active() => Confirmed >= Warmup
-        ? Shapes.Where(s => s.Confirmed >= VotesPerShape).OrderByDescending(s => s.Confirmed).Take(10).ToArray()
+        ? Shapes.Where(s => s.Confirmed >= VotesPerShape && s.Pixels.Length == GrayBand.ShapeSize).OrderByDescending(s => s.Confirmed).Take(10).ToArray()
         : [];
 
-    public PixelBox Focus(PixelBox broad, int fullHeight)
+    public PixelBox Focus(PixelBox window)
     {
         var common = CommonBoundary();
-        var proven = Shapes.Where(s => s.Confirmed >= VotesPerShape &&
-                                      (common is null || s.Boundary is null || Math.Abs(common.Value - s.Boundary.Value) <= 6))
-            .Select(s => s.Box)
-            .Where(b => b.Fits(broad)).ToArray();
-        if (proven.Length > 0)
-            return proven.Aggregate((a, b) => a.Union(b)).Grow(12, 9, broad);
-        if (common is { } boundary)
-        {
-            var top = Math.Clamp(boundary * fullHeight / 1000 - 5, broad.Y, broad.Bottom - 1);
-            return new(broad.X, top, broad.Width, broad.Bottom - top);
-        }
-        return broad;
+        var proven = Shapes.Where(s => s.Confirmed >= 2 && s.Box.Fits(window)).ToArray();
+        var best = proven.OrderByDescending(s => s.Boundary is { } b && common is { } c && Math.Abs(c - b) <= 6)
+            .ThenByDescending(s => s.Confirmed).FirstOrDefault();
+        if (best is null) return AdaptiveLayout.Discovery(window);
+        var focus = best.Box.Grow(16, 12, window);
+        // Include nearby variants while keeping distant ones on the template /
+        // discovery paths; a rare boundary never becomes a hard cutoff.
+        foreach (var shape in proven)
+            if (shape.Box.Fits(best.Box.Grow(48, 24, window)))
+                focus = focus.Union(shape.Box.Grow(16, 12, window));
+        return focus;
     }
 }
 

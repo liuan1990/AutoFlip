@@ -13,34 +13,34 @@ namespace AutoFlip;
 
 public sealed partial class KeywordFlipService
 {
-    private const long OcrFallbackMs = 1_000;
-    private const long WideScanMs = 2_000;
+    private const long DiscoveryMs = 2_000;
+    private const long FullDiscoveryMs = 4_000;
     private SwipeEpisode? _episode;
     private SwipeEpisode Episode => _episode!;
     private static AdaptiveProfileStore? _profileStore;
     private IReadOnlyDictionary<string, LayoutProfile>? _appliedProfiles;
     private string? _adaptiveKey;
-    private long _lastAdaptiveOcr;
-    private long _lastWideOcr;
+    private long _lastDiscoveryOcr, _lastFullOcr;
+    private long _adaptiveGestureUptime;
     private bool _retryWide;
-    private MissedRow? _missedRow;
-    private PlaybackReference? _playbackReference;
+    private OcrMiss? _ocrMiss;
+    private TransitionEvidence _evidence = new();
     private AdaptivePlan? _layout;
     private long _lastAdaptiveResult;
     private bool _adaptiveGesture;
     private bool _adaptiveSilenceReported;
-    private ObservedPage _lastObserved;
 
     private sealed record AdaptivePlan(string Key, string[] Keywords, LearnedShape[] Templates,
-        PixelBox Wide, PixelBox Focus, int GridHeight, ScanPolicy Policy, bool CheckRecoveryIcons = false);
+        PixelBox Window, PixelBox Discovery, PixelBox Focus, PixelBox TemplateArea,
+        PixelBox Scan = default, PixelBox Read = default, bool Fresh = false, OcrMiss? Miss = null);
 
-    private sealed record AdaptiveFrame(GrayBand Band, VisualMatch? Visual, PixelBox OcrArea, bool FullScan,
-        bool PlaybackIconsFound = false, PixelBox? Hint = null, bool Unchanged = false);
+    private sealed record AdaptiveFrame(GrayBand Band, VisualMatch? Visual, PixelBox OcrArea,
+        bool Unchanged = false);
 
     // Accessed from the service looper only. Keep one store across service
     // recreation so a late write can never overwrite a newer service's work.
     private AdaptiveProfileStore ProfileStore() => _profileStore ??=
-        new(static () => System.IO.Path.Combine(Android.App.Application.Context.FilesDir!.AbsolutePath, "autoflip-layout-v1.json"),
+        new(static () => System.IO.Path.Combine(Android.App.Application.Context.FilesDir!.AbsolutePath, "autoflip-layout-v2.json"),
             (confirmed, templates) => ProcessingLog.Add("识别学习进度", $"已验证 {confirmed} 次 · 启用模板 {templates} 个"),
             text => Log.Warn("KeywordFlipService", text));
 
@@ -48,24 +48,23 @@ public sealed partial class KeywordFlipService
     {
         _episode = null;
         _adaptiveKey = null;
-        _lastAdaptiveOcr = 0;
-        _lastWideOcr = 0;
+        _lastDiscoveryOcr = _lastFullOcr = 0;
+        _adaptiveGestureUptime = 0;
         _retryWide = false;
-        _missedRow = null;
-        _playbackReference = null;
+        _ocrMiss = null;
+        _evidence = new();
         _layout = null;
         _lastAdaptiveResult = 0;
         _adaptiveSilenceReported = false;
         _adaptiveGesture = false;
-        _lastObserved = ObservedPage.Unknown;
     }
 
     private AdaptivePlan? PlanAdaptive(ForegroundWindow target, string region, long now)
     {
-        if (region != RecognitionDefaults.Region || target.Package != RecognitionDefaults.Hongguo)
+        if (region != RecognitionDefaults.Region)
             return null;
         var keywords = GetNormalizedKeywords();
-        var key = $"{target.Package}:{target.Width}x{target.Height}:{string.Join(',', keywords)}";
+        var key = AdaptiveLayout.Key(target.Package, target.Width, target.Height, keywords);
         if (_adaptiveKey != key)
         {
             ResetAdaptive();
@@ -83,23 +82,32 @@ public sealed partial class KeywordFlipService
         {
             _appliedProfiles = profiles;
             _layout = null;
-            _playbackReference = null;
+            _ocrMiss = null;
         }
         if (_layout is null)
         {
             var height = Math.Max(1, (int)Math.Round(target.Height * (double)GrayBand.GridWidth / target.Width));
-            var top = height * 79 / 100;
-            var wide = new PixelBox(0, top, GrayBand.GridWidth, height - top);
+            var window = new PixelBox(0, 0, GrayBand.GridWidth, height);
+            var discovery = AdaptiveLayout.Discovery(window);
             LayoutProfile? profile = null;
             profiles?.TryGetValue(key, out profile);
-            _layout = new(key, keywords, profile?.Active() ?? [], wide, profile?.Focus(wide, height) ?? wide,
-                height, default);
+            var focus = profile?.Focus(window) ?? discovery;
+            var templates = profile?.Active().Where(t => t.Box.Fits(window)).ToArray() ?? [];
+            var templateArea = templates.Aggregate(focus, (area, shape) => area.Union(shape.Box.Grow(GrayBand.SearchX, GrayBand.SearchY, window)));
+            _layout = new(key, keywords, templates, window, discovery, focus, templateArea);
         }
-        var policy = new ScanPolicy(Episode.NeedsFreshOcr || _retryWide,
-            _lastWideOcr == 0 || now - _lastWideOcr >= WideScanMs,
-            _layout.Templates.Length == 0 || now - _lastAdaptiveOcr >= OcrFallbackMs, _missedRow,
-            _playbackReference);
-        return _layout with { Policy = policy, CheckRecoveryIcons = Episode.CanRearmFromIcons(now) };
+        var fullDue = _lastFullOcr == 0 || now - _lastFullOcr >= FullDiscoveryMs;
+        var discoveryDue = _retryWide || _lastDiscoveryOcr == 0 || now - _lastDiscoveryOcr >= DiscoveryMs;
+        var focusBox = Episode.NeedsFreshOcr && Episode.PromptBox.Fits(_layout.Window)
+            ? _evidence.VerifyArea(Episode.PromptBox, _layout.Window) : (PixelBox?)null;
+        var scan = AdaptiveLayout.ForFrame(_layout.Window, _layout.Discovery, _layout.Focus,
+            fullDue, discoveryDue, focusBox);
+        // Read window context only when it is needed to check anchors or learn
+        // a boundary. OCR itself receives the tighter scan rectangle.
+        var read = scan.Union(_layout.TemplateArea);
+        read = _evidence.IncludeAnchors(read, now);
+        return _layout with { Keywords = keywords, Scan = scan, Read = read,
+            Fresh = fullDue || discoveryDue || Episode.NeedsFreshOcr, Miss = _ocrMiss };
     }
 
     private void OnAdaptiveScreenshot(AccessibilityService.ScreenshotResult result, RecognitionCapture capture,
@@ -111,13 +119,9 @@ public sealed partial class KeywordFlipService
         {
             var windowCapture = OperatingSystem.IsAndroidVersionAtLeast(34);
             var target = capture.Target;
-            var rail = PlaybackIcons.Region(plan.GridHeight);
-            var needsRail = rail.Height > 132 &&
-                (plan.CheckRecoveryIcons || !plan.Policy.RequireWide && !plan.Policy.WideDue && plan.Policy.OcrDue);
             var window = new PixelBox(0, 0, target.Width, target.Height);
-            var top = MapFromGrid(needsRail ? rail : plan.Wide, plan, window).Y;
-            PixelBox? readArea = windowCapture ? new(0, top, target.Width, target.Height - top) : null;
-            source = ReadScreenshot(result, IsCurrentCapture(capture.Id), readArea, out var cropped);
+            var readArea = MapFromGrid(plan.Read, plan, window);
+            source = ReadScreenshot(result, IsCurrentCapture(capture.Id), windowCapture ? readArea : null, out var cropped);
             if (source is null)
             {
                 RecordCaptureFailure(capture.Id, "截图失败", "系统未返回图像", null);
@@ -126,41 +130,28 @@ public sealed partial class KeywordFlipService
             capture.Profiler.PixelCopyDoneAt = SystemClock.ElapsedRealtime();
             capture.Profiler.CroppedReadback = cropped;
             var (offsetX, offsetY, width, height) = cropped
-                ? (0, -top, target.Width, target.Height) : GetScreenshotBounds(source, target);
+                ? (-readArea.X, -readArea.Y, target.Width, target.Height) : GetScreenshotBounds(source, target);
             var mask = windowCapture ? null : capture.OverlayBounds;
             var sourceWindow = new PixelBox(offsetX, offsetY, width, height);
-            var band = MakeBand(source, MapFromGrid(plan.Wide, plan, sourceWindow), plan.Wide, plan.GridHeight, mask);
-            var reuseMiss = !plan.Policy.RequireWide &&
-                plan.Policy.Playback?.CanReuseMiss(band, plan.Templates) == true;
-            var visual = reuseMiss ? null : band.Match(plan.Templates, hongguo: true);
+            var band = MakeBand(source, MapFromGrid(plan.Read, plan, sourceWindow), plan.Read, plan.Window.Height, mask);
+            var reuseMiss = plan.Miss?.CanReuseTemplates(band, plan.Templates) == true;
+            var visual = reuseMiss ? null : band.Match(plan.Templates);
             capture.Profiler.TemplateReused = reuseMiss;
-            var choice = plan.Policy.Choose(band, plan.Focus, visual);
-            var area = choice.Area;
-            var iconsFound = false;
-            if (choice.CheckPlaybackIcons ||
-                (plan.CheckRecoveryIcons && choice.Hint is null && visual is null))
-            {
-                if (rail.Height > 132 && PlaybackIcons.Match(MakeBand(source,
-                    MapFromGrid(rail, plan, sourceWindow), rail, plan.GridHeight, mask)))
-                {
-                    iconsFound = true;
-                    if (choice.CheckPlaybackIcons) area = null;
-                }
-            }
+            var roi = plan.Scan;
+            var trustTemplate = visual is { Score: >= PromptPage.TemplateThreshold };
+            if (visual is not null && !trustTemplate && !plan.Fresh)
+                roi = visual.Box.Grow(14, 10, plan.Read);
+            var unchanged = visual is null && !plan.Fresh && plan.Miss?.CanReuseOcr(band, roi) == true;
             capture.Profiler.CropDoneAt = SystemClock.ElapsedRealtime();
-            // Reuse the same screenshot. Avoid upscaling a full-width strip just
-            // because it is short; OCR needs readable glyphs, not a fixed height.
-            if (area is { } roi)
+            if (!trustTemplate && !unchanged)
             {
                 var ocrSource = MapFromGrid(roi, plan, sourceWindow);
-                var size = OcrInput.Size(ocrSource, roi, width, choice.Hint,
-                    plan.Policy.RequireWide || choice.Hint is not null && roi == plan.Wide || visual is not null);
+                var size = OcrInput.Size(ocrSource, roi, width, visual?.Box, plan.Fresh && roi != plan.Window);
                 ocr = DrawAdaptiveCrop(source, ocrSource, size.Width, size.Height, mask);
                 capture.Profiler.Scaled = size.Width != ocrSource.Width;
             }
             capture.Profiler.ScaleDoneAt = SystemClock.ElapsedRealtime();
-            var frame = new AdaptiveFrame(band, visual, area ?? default, area == plan.Wide, iconsFound,
-                choice.Hint, choice.Unchanged);
+            var frame = new AdaptiveFrame(band, visual, roi, unchanged);
             var image = ocr;
             if (_handler.Post(() => StartAdaptiveOcr(capture, plan, frame, image)))
                 ocr = null;
@@ -207,10 +198,10 @@ public sealed partial class KeywordFlipService
 
     private static PixelBox MapFromGrid(PixelBox b, AdaptivePlan plan, PixelBox window)
     {
-        var x = window.X + b.X * window.Width / plan.Wide.Width;
-        var y = window.Y + b.Y * window.Height / plan.GridHeight;
-        var right = window.X + (int)Math.Ceiling(b.Right * (double)window.Width / plan.Wide.Width);
-        var bottom = window.Y + (int)Math.Ceiling(b.Bottom * (double)window.Height / plan.GridHeight);
+        var x = window.X + b.X * window.Width / plan.Window.Width;
+        var y = window.Y + b.Y * window.Height / plan.Window.Height;
+        var right = window.X + (int)Math.Ceiling(b.Right * (double)window.Width / plan.Window.Width);
+        var bottom = window.Y + (int)Math.Ceiling(b.Bottom * (double)window.Height / plan.Window.Height);
         return new(x, y, right - x, bottom - y);
     }
 
@@ -259,17 +250,9 @@ public sealed partial class KeywordFlipService
             {
                 var p = capture.Profiler;
                 p.OcrSubmittedAt = p.OcrCompletedAt = p.MatchDoneAt = SystemClock.ElapsedRealtime();
-                if (!frame.Unchanged)
-                    _missedRow = null;
-                if (frame.Visual is not null)
-                    _playbackReference = null;
-                ApplyAdaptivePage(capture, plan, HongguoPage.FromTemplate(frame.Visual));
-                if (frame.PlaybackIconsFound)
-                    _lastMatch = "播放控件";
-                else if (frame.Unchanged && plan.Policy.Playback is not null)
-                    _lastMatch = "正常播放";
+                ApplyAdaptivePage(capture, plan, frame.Band, PromptPage.FromTemplate(frame.Visual));
                 if (IsDebugProfilingEnabled())
-                    Log.Debug("KeywordFlipService", $"Smart frame {capture.Id}: no OCR, icons={frame.PlaybackIconsFound}, unchanged={frame.Unchanged}, score={frame.Visual?.Score:0.000}");
+                    Log.Debug("KeywordFlipService", $"Smart frame {capture.Id}: no OCR, unchanged={frame.Unchanged}, score={frame.Visual?.Score:0.000}");
                 p.FinishedAt = SystemClock.ElapsedRealtime();
                 EmitFrameProfile(capture);
                 return;
@@ -285,7 +268,7 @@ public sealed partial class KeywordFlipService
             }
             using var image = InputImage.FromBitmap(bitmap, 0);
             _ocrCaptureId = capture.Id;
-            _ocrStartedAt = _lastAdaptiveOcr = SystemClock.ElapsedRealtime();
+            _ocrStartedAt = SystemClock.ElapsedRealtime();
             _retryWide = true; // Keep recovery armed until a valid result arrives.
             capture.Profiler.OcrSubmittedAt = _ocrStartedAt;
             capture.Profiler.OcrWidth = bitmap.Width;
@@ -326,20 +309,28 @@ public sealed partial class KeywordFlipService
             }
             using (recognized)
             {
-                var page = ReadAdaptivePage(recognized, plan, frame, bitmap.Width, bitmap.Height);
-                _playbackReference = frame.FullScan && page.Kind == ObservedPage.Playback &&
-                    frame.Hint is null && frame.Visual is null && !plan.CheckRecoveryIcons
-                        ? new(frame.Band, plan.Templates) : null;
-                _missedRow = MissedRow.AfterOcr(plan.Policy.Miss, frame.Band, frame.Hint, frame.FullScan, page.Kind);
-                if (frame.FullScan)
-                    _lastWideOcr = _ocrStartedAt;
-                _retryWide = (!frame.FullScan || p.Scaled && !plan.Policy.RequireWide) &&
-                    page.Kind is ObservedPage.Unknown or ObservedPage.Blocked;
+                var lines = ReadAdaptiveLines(recognized, frame.OcrArea, bitmap.Width, bitmap.Height);
+                var page = PromptPage.Observe(lines, plan.Keywords, frame.Band);
+                var discovery = plan.Discovery.Fits(frame.OcrArea);
+                if (discovery) _lastDiscoveryOcr = _ocrStartedAt;
+                if (frame.OcrArea == plan.Window) _lastFullOcr = _ocrStartedAt;
+                _retryWide = false;
+                var now = SystemClock.ElapsedRealtime();
+                if (page.Kind == ObservedPage.Unknown && frame.Visual is null)
+                {
+                    if (Episode.Attempts != 0)
+                        page = _evidence.AfterGesture(lines, frame.OcrArea, Episode.PromptBox);
+                    else if (discovery)
+                        _evidence.ObserveNormal(lines, frame.Band, now);
+                    _ocrMiss = Episode.NeedsFreshOcr ? null : new(frame.Band, frame.OcrArea, plan.Templates);
+                }
+                else _ocrMiss = null;
                 p.MatchDoneAt = SystemClock.ElapsedRealtime();
                 if (IsDebugProfilingEnabled())
                     Log.Debug("KeywordFlipService", $"Smart frame {capture.Id}: {page.Kind}, {page.Source}, " +
-                        $"full={frame.FullScan}, ROI={frame.OcrArea}, score={frame.Visual?.Score:0.00}");
-                ApplyAdaptivePage(capture, plan, page);
+                        $"ROI={frame.OcrArea}, score={frame.Visual?.Score:0.00}");
+                ApplyAdaptivePage(capture, plan, frame.Band, page);
+
             }
         }
         catch (Exception e)
@@ -365,36 +356,29 @@ public sealed partial class KeywordFlipService
         SchedulePoll(Math.Max(0, _lastCaptureAt + CaptureIntervalMs() - SystemClock.ElapsedRealtime()));
     }
 
-    private static PageObservation ReadAdaptivePage(Text text, AdaptivePlan plan, AdaptiveFrame frame,
-        int imageWidth, int imageHeight)
+    private static List<DetectedLine> ReadAdaptiveLines(Text text, PixelBox bound, int imageWidth, int imageHeight)
     {
-        return HongguoPage.Observe(Lines(), plan.Keywords, frame.Band, frame.FullScan, frame.Visual,
-            plan.CheckRecoveryIcons && frame.PlaybackIconsFound);
-
-        IEnumerable<DetectedLine> Lines()
+        var lines = new List<DetectedLine>();
+        foreach (var block in text.TextBlocks)
         {
-            foreach (var block in text.TextBlocks)
+            using var ownedBlock = block;
+            foreach (var line in block.Lines)
             {
-                using var ownedBlock = block;
-                foreach (var line in block.Lines)
-                {
-                    using var ownedLine = line;
-                    using var rect = line.BoundingBox;
-                    if (rect is null)
-                        continue;
-                    var bound = frame.OcrArea;
-                    var left = bound.X + rect.Left * bound.Width / imageWidth;
-                    var top = bound.Y + rect.Top * bound.Height / imageHeight;
-                    var box = new PixelBox(left, top,
-                        Math.Max(1, (int)Math.Ceiling(rect.Width() * (double)bound.Width / imageWidth)),
-                        Math.Max(1, (int)Math.Ceiling(rect.Height() * (double)bound.Height / imageHeight)));
-                    yield return new(line.Text ?? "", box);
-                }
+                using var ownedLine = line;
+                using var rect = line.BoundingBox;
+                if (rect is null) continue;
+                var left = bound.X + rect.Left * bound.Width / imageWidth;
+                var top = bound.Y + rect.Top * bound.Height / imageHeight;
+                var right = bound.X + (int)Math.Ceiling(rect.Right * (double)bound.Width / imageWidth);
+                var bottom = bound.Y + (int)Math.Ceiling(rect.Bottom * (double)bound.Height / imageHeight);
+                var box = new PixelBox(left, top, right - left, bottom - top);
+                if (box.Fits(bound)) lines.Add(new(line.Text ?? "", box));
             }
         }
+        return lines;
     }
 
-    private void ApplyAdaptivePage(RecognitionCapture capture, AdaptivePlan plan, PageObservation page)
+    private void ApplyAdaptivePage(RecognitionCapture capture, AdaptivePlan plan, GrayBand band, PageObservation page)
     {
         _consecutiveFailures = 0;
         var now = SystemClock.ElapsedRealtime();
@@ -403,26 +387,19 @@ public sealed partial class KeywordFlipService
         _adaptiveSilenceReported = false;
         if (hadSilence)
             ProcessingLog.Add("智能识别已恢复");
-        if (page.Kind != ObservedPage.Unknown && page.Kind != _lastObserved)
-        {
-            if (page.Kind == ObservedPage.Blocked)
-                ProcessingLog.Add("检测到暗化的广告提示", "等待高置信模板命中或清晰的文字复核");
-            else if (page.Kind == ObservedPage.Playback)
-                ProcessingLog.Add("检测到播放页");
-            _lastObserved = page.Kind;
-        }
         var episode = Episode;
         var decision = episode.Observe(page, now);
         _lastMatch = page.Kind switch
         {
             ObservedPage.Ad => page.Line,
-            ObservedPage.Playback => "正常播放",
-            ObservedPage.Blocked => "等待浮层",
+            ObservedPage.Playback => "翻页已确认",
             _ => ""
         };
         if (decision == SwipeDecision.Swipe)
         {
             _swipeAttempt = episode.Attempts;
+            if (episode.Attempts == 0)
+                _evidence.Begin(band, page.Box, now);
             TrySwipeForPersistentKeyword(now, capture,
                 $"「{page.Line}」 · {page.Source} · 本帧识别 {now - capture.StartedAt} ms");
         }
@@ -430,21 +407,22 @@ public sealed partial class KeywordFlipService
         {
             if (episode.VerifiedMethod is { } method)
                 SwipeHistory.Record(method);
-            ProcessingLog.Add("已确认返回播放页", "连续识别到正常播放控件");
+            ProcessingLog.Add("已确认翻页", $"{page.Source} · 连续两帧未见提示");
             if (episode.Sample is { } sample && !ProfileStore().TryLearn(plan.Key, sample))
                 Log.Warn("KeywordFlipService", "Skipped layout learning: profile writer queue is full");
         }
         else if (decision == SwipeDecision.Exhausted)
-            ProcessingLog.Add("暂未确认翻页", "已停止对这条提示重试，继续等待正常播放页");
+            ProcessingLog.Add("暂未确认翻页", "已停止重试，确认提示消失后恢复监控");
     }
 
     private void FinishAdaptiveGesture(bool completed)
     {
         _adaptiveGesture = false;
+        if (!completed) _evidence.ClearScroll();
         var cooldown = Math.Clamp(Preferences.Get(SwipeCooldownKey, 4), 1, 20) * 500L;
         Episode.FinishGesture(SystemClock.ElapsedRealtime(), completed, cooldown);
         if (completed)
-            ProcessingLog.Add("上滑手势完成", "正在验证是否返回正常播放");
+            ProcessingLog.Add("上滑手势完成", "正在验证页面是否翻动");
         RefreshAfterSettingsChange();
     }
 

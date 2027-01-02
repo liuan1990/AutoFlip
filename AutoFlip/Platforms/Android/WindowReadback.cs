@@ -28,8 +28,8 @@ internal static class WindowReadback
         var state = Volatile.Read(ref _state);
         if (state is Disabled or Checking)
             return null;
-        if (crop.Width != buffer.Width || crop.Bottom != buffer.Height || crop.X != 0 ||
-            crop.Y <= 0 || crop.Height <= 0)
+        var window = new PixelBox(0, 0, buffer.Width, buffer.Height);
+        if (crop == window || !crop.Fits(window))
             return null;
 
         var usage = (ulong)buffer.Usage;
@@ -105,7 +105,7 @@ internal static class WindowReadback
         try
         {
             var rowLength = checked(crop.Width * BytesPerPixel);
-            if (address == 0 || bytesPerPixel != BytesPerPixel || stride < rowLength ||
+            if (address == 0 || bytesPerPixel != BytesPerPixel || (long)crop.Right * BytesPerPixel > stride ||
                 (long)crop.Bottom * stride > int.MaxValue)
                 return null;
             destination = Bitmap.CreateBitmap(crop.Width, crop.Height, Bitmap.Config.Argb8888!);
@@ -116,7 +116,7 @@ internal static class WindowReadback
             try
             {
                 if (dest == 0) return null;
-                var srcRow = (byte*)address + crop.Y * stride;
+                var srcRow = (byte*)address + crop.Y * stride + crop.X * BytesPerPixel;
                 var dstRow = (byte*)dest;
                 for (var row = 0; row < crop.Height; row++, srcRow += stride, dstRow += rowBytes)
                     Buffer.MemoryCopy(srcRow, dstRow, rowLength, rowLength);

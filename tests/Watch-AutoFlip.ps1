@@ -4,13 +4,15 @@ param(
     [string] $Serial,
     [Parameter(Mandatory = $true)]
     [string] $OutputDirectory,
+    [ValidatePattern('^[A-Za-z0-9_.]+$')]
+    [string] $TargetPackage,
     [ValidateRange(15, 28800)]
     [int] $Seconds = 600,
     [string] $Adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 )
 
 # Read-only on the phone: do not wake it, launch apps, clear logcat or restart
-# the service. Record only whether Hongguo is in the foreground.
+# the service. If a package was specified, record only whether it is focused.
 $ErrorActionPreference = 'Stop'
 if ((& $Adb -s $Serial get-state) -ne 'device' -or $LASTEXITCODE -ne 0) {
     throw 'The selected device is not connected.'
@@ -46,12 +48,14 @@ try {
         $state = @(& $Adb -s $Serial shell 'date +%s; dumpsys activity services cn.codex.autoflip/.KeywordFlipService | grep app=ProcessRecord; dumpsys window | grep mCurrentFocus')
         $transportOk = $LASTEXITCODE -eq 0 -and $state.Count -ge 2 -and $state[0] -match '^\d+$'
         $processId = if ($transportOk) { Get-ServiceProcess $state } else { '' }
-        $inHongguo = $transportOk -and [bool]($state -match 'mCurrentFocus=.*com\.phoenix\.read/')
+        $inTarget = if ($TargetPackage) {
+            $transportOk -and [bool]($state -match ('mCurrentFocus=.*[ {]' + [regex]::Escape($TargetPackage) + '/'))
+        }
         [pscustomobject]@{
             ElapsedSeconds = [int]$watch.Elapsed.TotalSeconds
             DeviceEpoch = if ($transportOk) { $state[0] } else { '' }
             Process = $processId
-            HongguoForeground = $inHongguo
+            TargetForeground = $inTarget
             TransportOk = $transportOk
         } | Export-Csv -LiteralPath $samplesPath -Append -NoTypeInformation -Encoding UTF8
         if (-not $transportOk) { $result = 'transport unavailable'; break }
@@ -75,7 +79,7 @@ if ((& $Adb -s $Serial get-state) -eq 'device' -and $LASTEXITCODE -eq 0) {
         Set-Content -LiteralPath $exitPath -Encoding UTF8
 }
 $samples = @(Import-Csv -LiteralPath $samplesPath)
-$foreground = @($samples | Where-Object { $_.HongguoForeground -eq 'True' })
+$foreground = @($samples | Where-Object { $_.TargetForeground -eq 'True' })
 Write-Output "started=$($started.ToString('o')) elapsed=$([int]$watch.Elapsed.TotalSeconds)s process=$initial result=$result"
 Write-Output "foregroundSamples=$($foreground.Count)/$($samples.Count) logs=$($directory.FullName)"
 & (Join-Path $PSScriptRoot 'Measure-AutoFlip.ps1') -LogFile $profilePath

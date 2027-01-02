@@ -100,7 +100,7 @@ internal sealed class AdaptiveProfileStore : IAsyncDisposable
                     continue;
                 profile.Boundaries = profile.Boundaries?.Where(y => y is >= 0 and <= 1000).TakeLast(48).ToList() ?? [];
                 profile.Shapes = profile.Shapes?.Where(s => s is not null && !string.IsNullOrEmpty(s.Line) &&
-                    s.Box is { Width: > 0, Height: > 0 } && s.Pixels is { Length: GrayBand.ShapeSize } &&
+                    s.Box is { Width: > 0, Height: > 0 } && s.Pixels is { Length: 0 or GrayBand.ShapeSize } &&
                     s.Confirmed > 0).Take(20).ToList() ?? [];
                 profiles[key] = profile;
                 if (profiles.Count == MaxProfiles) break;

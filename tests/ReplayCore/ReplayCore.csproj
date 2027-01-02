@@ -12,6 +12,6 @@
     <Compile Include="../../AutoFlip/SwipeEpisode.cs" Link="SwipeEpisode.cs" />
     <Compile Include="../../AutoFlip/SwipeTotals.cs" Link="SwipeTotals.cs" />
     <Compile Include="../../AutoFlip/WindowObstruction.cs" Link="WindowObstruction.cs" />
-    <Compile Include="../../AutoFlip/PlaybackIcons.cs" Link="PlaybackIcons.cs" />
+    <Compile Include="../../AutoFlip/TransitionEvidence.cs" Link="TransitionEvidence.cs" />
   </ItemGroup>
 </Project>

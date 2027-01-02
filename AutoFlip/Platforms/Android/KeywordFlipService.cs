@@ -1,4 +1,4 @@
-using Android.AccessibilityServices;
+﻿using Android.AccessibilityServices;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
@@ -188,6 +188,20 @@ public sealed partial class KeywordFlipService : AccessibilityService
     {
         if (accessibilityEvent is null || !ReferenceEquals(_connectedService, this))
             return;
+
+        if (accessibilityEvent.EventType == EventTypes.ViewScrolled)
+        {
+            // Scroll events are evidence only for a recent gesture in the
+            // same selected window. They never schedule another capture.
+            if (_foregroundWindow is { } scrolled && _episode is { Attempts: > 0 } &&
+                _adaptiveGestureUptime != 0 && accessibilityEvent.WindowId == scrolled.Id &&
+                accessibilityEvent.PackageName == scrolled.Package &&
+                accessibilityEvent.EventTime - _adaptiveGestureUptime is >= 0 and <= 2_000 &&
+                (Math.Abs((long)accessibilityEvent.ScrollDeltaY) >= Math.Max(16, scrolled.Height / 12) ||
+                 Math.Abs((long)accessibilityEvent.ScrollDeltaX) >= Math.Max(16, scrolled.Width / 12)))
+                _evidence.MarkScrolled();
+            return;
+        }
 
         if (accessibilityEvent.WindowId == _identityWindow &&
             ((accessibilityEvent.EventType == EventTypes.WindowsChanged &&
@@ -424,8 +438,7 @@ public sealed partial class KeywordFlipService : AccessibilityService
     {
         _consecutiveFailures = 0;
         _episode?.LoseFrame();
-        _missedRow = null;
-        _playbackReference = null;
+        _ocrMiss = null;
         _retryWide = true;
         if (resetOcr)
             CloseRecognizer();
@@ -1339,7 +1352,7 @@ public sealed partial class KeywordFlipService : AccessibilityService
                 {
                     1 => (0.79f, 0.73f, 0.32f, 270),
                     2 => (0.33f, 0.76f, 0.26f, 340),
-                    _ => (0.21f, 0.70f, 0.38f, 240)
+                    _ => (0.50f, 0.74f, 0.36f, 240)
                 }
                 : (_swipeAttempt % 2 == 0 ? 0.18f : 0.82f, 0.60f, 0.40f, 220)
             : (_swipeAttempt % 3) switch
@@ -1390,7 +1403,11 @@ public sealed partial class KeywordFlipService : AccessibilityService
             }
             _adaptiveGesture = capture.Adaptive is not null;
             if (_adaptiveGesture)
+            {
+                _adaptiveGestureUptime = SystemClock.UptimeMillis();
+                _evidence.ClearScroll();
                 Episode.BeginSwipe();
+            }
             var accepted = DispatchGesture(gesture, new SwipeResultCallback(this, gestureId, manualMethod), _handler);
             if (accepted)
             {
